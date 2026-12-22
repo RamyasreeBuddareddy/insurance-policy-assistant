@@ -5,8 +5,19 @@ import api_client
 from tests.conftest import ROOT
 
 SAMPLE_POLICIES = [
-    {"id": "p1", "name": "Aurora Shield Basic", "filename": "aurora.pdf", "pages": 3, "chunks": 4, "created": "2026-12-02"},
-    {"id": "p2", "name": "Horizon Care Plus", "filename": "horizon.pdf", "pages": 3, "chunks": 4, "created": "2026-12-01"},
+    {
+        "id": "p1", "name": "Aurora Shield Basic", "filename": "aurora.pdf",
+        "pages": 3, "chunks": 4, "created": "2026-12-03", "sha256": "hash_aurora",
+    },
+    {
+        "id": "p2", "name": "Horizon Care Plus", "filename": "horizon.pdf",
+        "pages": 3, "chunks": 4, "created": "2026-12-02", "sha256": "hash_horizon",
+    },
+    # Intentional duplicate SHA-256 entry simulating stale backend response
+    {
+        "id": "p2_dup", "name": "second", "filename": "horizon.pdf",
+        "pages": 3, "chunks": 4, "created": "2026-12-01", "sha256": "hash_horizon",
+    },
 ]
 
 
@@ -143,3 +154,17 @@ def test_ui_disclaimer_ask_and_compare(monkeypatch):
     assert "Clause 3.2" in html_all
     assert len(at.dataframe) == 1
     assert "No clause numbers in PDF" in at.dataframe[0].value["Clauses Cited"].tolist()
+
+    # Duplicate p2_dup must NOT appear in sidebar card list or count
+    assert "Indexed policies (2)" in html_all
+    assert "p2_dup" not in [b.key for b in at.button]
+    assert at.button(key="clear_chat_btn").label == "Clear chat"
+
+    # Two-step delete confirmation: clicking × shows Confirm / Cancel before deleting
+    at.button(key="del_pol_p1").click().run()
+    assert not at.exception
+    assert at.session_state["confirm_delete_id"] == "p1"
+    assert at.button(key="confirm_del_p1")
+    at.button(key="cancel_del_p1").click().run()
+    assert not at.exception
+    assert at.session_state["confirm_delete_id"] is None

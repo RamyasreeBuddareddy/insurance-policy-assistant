@@ -4,6 +4,7 @@ Premium dark SaaS dashboard UI calling the existing FastAPI backend (`api.py`)
 for PDF upload, isolated single-policy Q&A, and side-by-side policy comparison.
 Adapted from an earlier PDF question-answering app (Notes Assistant).
 """
+import hashlib
 import html
 import re
 
@@ -42,7 +43,7 @@ COMPARE_TOPICS = [
 RETRIEVAL_MODES = ("rerank", "hybrid", "mmr", "sim")
 
 # ----------------------------------------------------------------------------
-# Premium Dark SaaS CSS (charcoal + dark navy + blue/violet accents)
+# Dark SaaS CSS (preserving deep charcoal + indigo theme, tighter density)
 # ----------------------------------------------------------------------------
 CUSTOM_CSS = """
 <style>
@@ -53,32 +54,32 @@ CUSTOM_CSS = """
     --ipa-border: #1E2A45;
     --ipa-border-hover: #3B4E7A;
     --ipa-text: #F1F5F9;
-    --ipa-muted: #94A3B8;
+    --ipa-muted: #A3B3CA;
     --ipa-indigo: #6366F1;
     --ipa-violet: #8B5CF6;
     --ipa-blue: #3B82F6;
-    --ipa-indigo-soft: rgba(99, 102, 241, 0.14);
-    --ipa-blue-soft: rgba(59, 130, 246, 0.14);
+    --ipa-indigo-soft: rgba(99, 102, 241, 0.16);
+    --ipa-blue-soft: rgba(59, 130, 246, 0.15);
     --ipa-green: #10B981;
     --ipa-green-soft: rgba(16, 185, 129, 0.14);
     --ipa-red: #EF4444;
     --ipa-red-soft: rgba(239, 68, 68, 0.14);
   }
 
-  /* Keep top overlay header transparent so hero heading is never clipped */
+  /* Keep top overlay header transparent while keeping hero title unclipped */
   [data-testid="stHeader"] {
     background: transparent !important;
   }
   [data-testid="stMainBlockContainer"], .block-container {
-    padding-top: 3.75rem !important;
-    padding-bottom: 2.5rem !important;
+    padding-top: 3.1rem !important;
+    padding-bottom: 2rem !important;
     max-width: 1220px;
   }
   [data-testid="stAppDeployButton"], .stAppDeployButton {
     display: none !important;
   }
 
-  /* Sidebar subtle gradient backdrop */
+  /* Sidebar surface */
   [data-testid="stSidebar"] {
     background: linear-gradient(180deg, #0A0F1E 0%, #080C17 100%) !important;
     border-right: 1px solid var(--ipa-border) !important;
@@ -88,22 +89,22 @@ CUSTOM_CSS = """
   .ipa-brand {
     display: flex;
     align-items: center;
-    gap: 0.72rem;
-    padding: 0.25rem 0 0.45rem 0;
+    gap: 0.7rem;
+    padding: 0.15rem 0 0.35rem 0;
   }
   .ipa-brand-icon {
-    width: 40px;
-    height: 40px;
-    border-radius: 12px;
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
     display: flex;
     align-items: center;
     justify-content: center;
     background: linear-gradient(135deg, #6366F1 0%, #8B5CF6 50%, #3B82F6 100%);
-    box-shadow: 0 6px 18px rgba(99, 102, 241, 0.35);
+    box-shadow: 0 5px 16px rgba(99, 102, 241, 0.34);
     flex-shrink: 0;
   }
   .ipa-brand-check {
-    width: 14px;
+    width: 13px;
     height: 8px;
     border-left: 2.8px solid #FFFFFF;
     border-bottom: 2.8px solid #FFFFFF;
@@ -118,8 +119,8 @@ CUSTOM_CSS = """
     letter-spacing: -0.015em;
   }
   .ipa-brand-sub {
-    font-size: 0.73rem;
-    color: var(--ipa-muted);
+    font-size: 0.77rem;
+    color: #B4C2D8;
     line-height: 1.3;
     margin-top: 2px;
   }
@@ -130,18 +131,18 @@ CUSTOM_CSS = """
     align-items: center;
     justify-content: space-between;
     gap: 0.45rem;
-    padding: 0.42rem 0.75rem;
+    padding: 0.38rem 0.72rem;
     border-radius: 10px;
-    font-size: 0.78rem;
+    font-size: 0.80rem;
     font-weight: 600;
-    margin: 0.5rem 0 0.85rem 0;
+    margin: 0.4rem 0 0.75rem 0;
     border: 1px solid transparent;
     box-sizing: border-box;
   }
   .ipa-status-left {
     display: inline-flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.48rem;
   }
   .ipa-status-ok {
     background: var(--ipa-green-soft);
@@ -155,8 +156,9 @@ CUSTOM_CSS = """
   }
   .ipa-status-port {
     font-family: 'JetBrains Mono', monospace;
-    font-size: 0.68rem;
-    opacity: 0.82;
+    font-size: 0.72rem;
+    color: #E2E8F0;
+    opacity: 0.88;
   }
   .ipa-dot {
     width: 8px;
@@ -173,125 +175,142 @@ CUSTOM_CSS = """
     box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25);
   }
 
-  /* Sidebar section headings */
+  /* Sidebar section headings & higher-contrast micro labels */
   .ipa-side-label {
-    font-size: 0.70rem;
+    font-size: 0.75rem;
     font-weight: 700;
-    letter-spacing: 0.08em;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
-    color: #7C8DB5;
-    margin: 0.95rem 0 0.4rem 0;
+    color: #9FB0CC;
+    margin: 0.85rem 0 0.38rem 0;
   }
-
-  /* Sidebar uploader dropzone */
   [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] {
     background: var(--ipa-navy-2);
-    border: 1px dashed #33456E;
+    border: 1px dashed #3B4F7A;
     border-radius: 12px;
-    padding: 0.85rem 0.65rem;
-    transition: border-color 0.2s ease, background 0.2s ease;
+    padding: 0.8rem 0.65rem;
+    transition: border-color 0.18s ease, background 0.18s ease;
   }
   [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"]:hover {
     border-color: var(--ipa-indigo);
     background: rgba(99, 102, 241, 0.08);
   }
+  [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] small,
+  [data-testid="stSidebar"] [data-testid="stFileUploaderFile"] small {
+    font-size: 0.79rem !important;
+    color: #CBD5E1 !important;
+    opacity: 1 !important;
+  }
 
-  /* Primary gradient buttons */
+  /* Primary CTA gradient button (Upload and index, Compare policies) */
   .stButton > button[kind="primary"] {
     background: linear-gradient(135deg, #6366F1 0%, #3B82F6 100%) !important;
-    border: 1px solid rgba(129, 140, 248, 0.45) !important;
+    border: 1px solid rgba(129, 140, 248, 0.5) !important;
     color: #FFFFFF !important;
     font-weight: 600 !important;
-    box-shadow: 0 4px 14px rgba(99, 102, 241, 0.26);
-    transition: transform 0.15s ease, box-shadow 0.2s ease, opacity 0.15s ease;
+    box-shadow: 0 4px 14px rgba(99, 102, 241, 0.28);
+    transition: transform 0.15s ease, box-shadow 0.2s ease;
   }
   .stButton > button[kind="primary"]:hover:not(:disabled) {
     transform: translateY(-1px);
-    box-shadow: 0 6px 20px rgba(99, 102, 241, 0.40);
-  }
-  .stButton > button[kind="secondary"] {
-    background: var(--ipa-navy) !important;
-    border: 1px solid var(--ipa-border) !important;
-    transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
-  }
-  .stButton > button[kind="secondary"]:hover:not(:disabled) {
-    border-color: var(--ipa-indigo) !important;
-    background: var(--ipa-indigo-soft) !important;
-    transform: translateY(-1px);
+    box-shadow: 0 6px 20px rgba(99, 102, 241, 0.42);
   }
 
-  /* Sidebar indexed policy cards */
+  /* Subtle secondary / ghost styling for Clear chat */
+  .st-key-clear_chat_btn button {
+    background: transparent !important;
+    border: 1px solid var(--ipa-border-hover) !important;
+    color: #CBD5E1 !important;
+    font-weight: 500 !important;
+    box-shadow: none !important;
+  }
+  .st-key-clear_chat_btn button:hover:not(:disabled) {
+    background: rgba(148, 163, 184, 0.10) !important;
+    border-color: #64748B !important;
+    color: #FFFFFF !important;
+  }
+
+  /* Sidebar indexed policy cards — clean truncation so delete button is never crowded */
   .ipa-policy-card {
     background: linear-gradient(135deg, #121A30 0%, #0F1629 100%);
     border: 1px solid var(--ipa-border);
-    border-radius: 11px;
-    padding: 0.65rem 0.78rem;
-    margin-bottom: 0.35rem;
-    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
-    transition: border-color 0.18s ease, transform 0.18s ease;
+    border-radius: 10px;
+    padding: 0.58rem 0.72rem;
+    min-width: 0;
+    overflow: hidden;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.20);
+    transition: border-color 0.16s ease;
   }
   .ipa-policy-card:hover {
     border-color: var(--ipa-border-hover);
-    transform: translateY(-1px);
   }
   .ipa-policy-name {
-    font-size: 0.86rem;
+    font-size: 0.90rem;
     font-weight: 600;
     color: #FFFFFF;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
   }
   .ipa-policy-file {
-    font-size: 0.71rem;
-    color: var(--ipa-muted);
+    font-size: 0.77rem;
+    color: #CBD5E1;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    min-width: 0;
     margin-top: 2px;
   }
   .ipa-policy-meta {
     display: flex;
     gap: 0.38rem;
     flex-wrap: wrap;
-    margin-top: 0.4rem;
+    margin-top: 0.38rem;
   }
   .ipa-chip {
     display: inline-block;
-    font-size: 0.69rem;
+    font-size: 0.74rem;
     font-weight: 500;
-    color: #CBD5E1;
-    background: rgba(148, 163, 184, 0.11);
-    border: 1px solid rgba(148, 163, 184, 0.18);
+    color: #E2E8F0;
+    background: rgba(148, 163, 184, 0.14);
+    border: 1px solid rgba(148, 163, 184, 0.24);
     border-radius: 6px;
-    padding: 0.12rem 0.44rem;
+    padding: 0.12rem 0.46rem;
+    line-height: 1.3;
   }
   .ipa-chip-accent {
     color: #C7D2FE;
     background: var(--ipa-indigo-soft);
-    border-color: rgba(99, 102, 241, 0.32);
+    border-color: rgba(99, 102, 241, 0.34);
   }
   .ipa-chip-blue {
     color: #BFDBFE;
     background: var(--ipa-blue-soft);
-    border-color: rgba(59, 130, 246, 0.32);
+    border-color: rgba(59, 130, 246, 0.34);
+  }
+  .ipa-del-prompt {
+    font-size: 0.78rem;
+    color: #FCA5A5;
+    margin: 0.2rem 0 0.25rem 0.1rem;
+    font-weight: 500;
   }
 
-  /* Hero dashboard card */
+  /* Tighter Hero dashboard card so Ask controls sit higher above the fold */
   .ipa-hero {
     background:
-      radial-gradient(circle at 92% 18%, rgba(99, 102, 241, 0.24), transparent 46%),
-      radial-gradient(circle at 75% 90%, rgba(59, 130, 246, 0.14), transparent 44%),
+      radial-gradient(circle at 92% 18%, rgba(99, 102, 241, 0.22), transparent 46%),
+      radial-gradient(circle at 75% 90%, rgba(59, 130, 246, 0.12), transparent 44%),
       linear-gradient(135deg, #0F1629 0%, #0B1222 100%);
     border: 1px solid var(--ipa-border-hover);
-    border-radius: 16px;
-    padding: 1.45rem 1.65rem;
-    margin: 0.2rem 0 0.95rem 0;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
+    border-radius: 14px;
+    padding: 1.0rem 1.3rem;
+    margin: 0.1rem 0 0.55rem 0;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
   }
   .ipa-hero-kicker {
     display: inline-block;
-    font-size: 0.70rem;
+    font-size: 0.68rem;
     font-weight: 700;
     letter-spacing: 0.08em;
     text-transform: uppercase;
@@ -299,98 +318,131 @@ CUSTOM_CSS = """
     background: rgba(99, 102, 241, 0.16);
     border: 1px solid rgba(129, 140, 248, 0.28);
     border-radius: 999px;
-    padding: 0.18rem 0.65rem;
-    margin-bottom: 0.55rem;
+    padding: 0.14rem 0.58rem;
+    margin-bottom: 0.38rem;
   }
   .ipa-hero h1 {
     margin: 0;
-    font-size: 1.85rem;
+    font-size: 1.6rem;
     font-weight: 800;
-    letter-spacing: -0.03em;
+    letter-spacing: -0.028em;
     background: linear-gradient(90deg, #FFFFFF 0%, #CBD5E1 65%, #A5B4FC 100%);
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
-    line-height: 1.2;
+    line-height: 1.18;
   }
   .ipa-hero p {
-    margin: 0.38rem 0 0 0;
-    font-size: 0.96rem;
+    margin: 0.22rem 0 0 0;
+    font-size: 0.90rem;
     color: var(--ipa-muted);
     max-width: 720px;
   }
 
-  /* Dashboard KPI metric cards */
+  /* Compact KPI metric cards */
   [data-testid="stMetric"] {
     background: linear-gradient(145deg, #111930 0%, #0D1426 100%);
     border: 1px solid var(--ipa-border);
-    border-radius: 13px;
-    padding: 0.9rem 1.05rem;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
-    transition: border-color 0.2s ease, transform 0.2s ease;
+    border-radius: 12px;
+    padding: 0.65rem 0.9rem;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.20);
+    transition: border-color 0.18s ease, transform 0.18s ease;
   }
   [data-testid="stMetric"]:hover {
     border-color: var(--ipa-border-hover);
-    transform: translateY(-2px);
+    transform: translateY(-1px);
   }
   [data-testid="stMetricLabel"] {
-    color: #8EA0C2 !important;
+    color: #9FB0CC !important;
     font-size: 0.78rem !important;
     font-weight: 600 !important;
   }
   [data-testid="stMetricValue"] {
     color: #FFFFFF !important;
-    font-size: 1.55rem !important;
+    font-size: 1.4rem !important;
     font-weight: 700 !important;
   }
 
-  /* Tabs polish */
+  /* Slightly tighter informational disclaimer strip */
+  [data-testid="stAlert"] {
+    padding: 0.62rem 0.9rem !important;
+    margin: 0.2rem 0 0.45rem 0 !important;
+  }
+
+  /* Clear active pill + underline indicator for Ask / Compare switcher */
   [data-testid="stTabs"] [role="tablist"] {
-    gap: 0.5rem;
+    gap: 0.45rem;
     border-bottom: 1px solid var(--ipa-border);
-    margin-bottom: 0.35rem;
+    margin-bottom: 0.45rem;
+    padding-bottom: 0.25rem;
   }
   [data-testid="stTabs"] button[role="tab"] {
-    padding: 0.6rem 1rem;
+    padding: 0.48rem 0.95rem;
     font-weight: 600;
-    font-size: 0.91rem;
-    color: var(--ipa-muted);
+    font-size: 0.90rem;
+    color: #94A3B8;
     border-radius: 8px 8px 0 0;
-    transition: color 0.15s ease, background 0.15s ease;
+    border-bottom: 2.5px solid transparent;
+    background: transparent;
+    transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
   }
   [data-testid="stTabs"] button[role="tab"]:hover {
-    color: #FFFFFF;
+    color: #F1F5F9;
     background: rgba(99, 102, 241, 0.08);
   }
   [data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
-    color: #FFFFFF;
+    color: #FFFFFF !important;
+    background: rgba(99, 102, 241, 0.16) !important;
+    border-bottom: 2.5px solid #6366F1 !important;
   }
 
   /* Chat message bubbles */
   [data-testid="stChatMessage"] {
     background: var(--ipa-navy);
     border: 1px solid var(--ipa-border);
-    border-radius: 14px;
-    padding: 1rem 1.2rem;
-    margin-bottom: 0.8rem;
-    line-height: 1.62;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+    border-radius: 13px;
+    padding: 0.9rem 1.1rem;
+    margin-bottom: 0.7rem;
+    line-height: 1.6;
+    box-shadow: 0 3px 12px rgba(0, 0, 0, 0.16);
   }
   [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
-    background: linear-gradient(135deg, rgba(99, 102, 241, 0.18) 0%, rgba(59, 130, 246, 0.11) 100%);
-    border-color: rgba(99, 102, 241, 0.35);
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.18) 0%, rgba(59, 130, 246, 0.10) 100%);
+    border-color: rgba(99, 102, 241, 0.34);
   }
 
   /* Chat input area */
   [data-testid="stChatInput"] {
-    border-radius: 14px !important;
+    border-radius: 13px !important;
     border: 1px solid var(--ipa-border-hover) !important;
     background: var(--ipa-navy) !important;
-    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.28);
+    box-shadow: 0 5px 18px rgba(0, 0, 0, 0.25);
   }
   [data-testid="stChatInput"]:focus-within {
     border-color: var(--ipa-indigo) !important;
-    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22), 0 6px 22px rgba(0, 0, 0, 0.28);
+    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22), 0 5px 18px rgba(0, 0, 0, 0.25);
+  }
+
+  /* Flatter, quieter empty-state banner so chat input keeps primary focus */
+  .ipa-empty {
+    background: rgba(15, 22, 41, 0.50);
+    border: 1px dashed #24324E;
+    border-radius: 11px;
+    padding: 0.95rem 1.15rem;
+    text-align: center;
+    margin: 0.55rem 0 0.65rem 0;
+  }
+  .ipa-empty-title {
+    font-size: 0.93rem;
+    font-weight: 500;
+    color: #CBD5E1;
+    margin-bottom: 0.18rem;
+  }
+  .ipa-empty-sub {
+    font-size: 0.82rem;
+    color: #8B9DB8;
+    max-width: 560px;
+    margin: 0 auto;
   }
 
   /* Styled fintech table for coverage summaries */
@@ -400,14 +452,14 @@ CUSTOM_CSS = """
     border: 1px solid var(--ipa-border-hover);
     border-radius: 12px;
     background: #0B1221;
-    margin: 0.7rem 0 0.9rem 0;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.20);
+    margin: 0.6rem 0 0.8rem 0;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
   }
   .ipa-table {
     width: 100%;
     border-collapse: collapse;
     font-size: 0.88rem;
-    line-height: 1.58;
+    line-height: 1.56;
     min-width: 480px;
   }
   .ipa-table thead th {
@@ -418,12 +470,12 @@ CUSTOM_CSS = """
     letter-spacing: 0.05em;
     text-transform: uppercase;
     text-align: left;
-    padding: 0.76rem 1rem;
+    padding: 0.72rem 0.95rem;
     border-bottom: 1px solid var(--ipa-border-hover);
     white-space: nowrap;
   }
   .ipa-table tbody td {
-    padding: 0.78rem 1rem;
+    padding: 0.74rem 0.95rem;
     border-bottom: 1px solid rgba(30, 42, 69, 0.85);
     color: #E5E7EB;
     vertical-align: top;
@@ -431,9 +483,6 @@ CUSTOM_CSS = """
   }
   .ipa-table tbody tr:last-child td {
     border-bottom: none;
-  }
-  .ipa-table tbody tr {
-    transition: background 0.14s ease;
   }
   .ipa-table tbody tr:hover td {
     background: rgba(99, 102, 241, 0.07);
@@ -443,9 +492,6 @@ CUSTOM_CSS = """
     color: #F8FAFC;
     min-width: 150px;
     width: 22%;
-  }
-  .ipa-table tbody td:last-child {
-    min-width: 135px;
   }
   .ipa-val-hl {
     color: #C7D2FE;
@@ -468,40 +514,18 @@ CUSTOM_CSS = """
     margin: 0.1rem 0;
   }
 
-  /* Empty state card */
-  .ipa-empty {
-    background: linear-gradient(145deg, #0F1629 0%, #0C1222 100%);
-    border: 1px dashed var(--ipa-border-hover);
-    border-radius: 14px;
-    padding: 1.75rem 1.35rem;
-    text-align: center;
-    margin: 0.75rem 0 1rem 0;
-  }
-  .ipa-empty-title {
-    font-size: 1.02rem;
-    font-weight: 600;
-    color: #FFFFFF;
-    margin-bottom: 0.28rem;
-  }
-  .ipa-empty-sub {
-    font-size: 0.87rem;
-    color: var(--ipa-muted);
-    max-width: 560px;
-    margin: 0 auto;
-  }
-
   /* Compare card headers */
   .ipa-cmp-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 0.5rem;
-    padding-bottom: 0.6rem;
-    margin-bottom: 0.7rem;
+    padding-bottom: 0.55rem;
+    margin-bottom: 0.65rem;
     border-bottom: 1px solid var(--ipa-border-hover);
   }
   .ipa-cmp-title {
-    font-size: 1.06rem;
+    font-size: 1.04rem;
     font-weight: 700;
     color: #FFFFFF;
     word-break: break-word;
@@ -519,50 +543,75 @@ CUSTOM_CSS = """
     background: #080D18;
     border-left: 3px solid var(--ipa-indigo);
     border-radius: 0 9px 9px 0;
-    padding: 0.7rem 0.9rem;
+    padding: 0.65rem 0.85rem;
     font-family: 'JetBrains Mono', monospace;
     font-size: 0.79rem;
-    line-height: 1.58;
+    line-height: 1.56;
     color: #CBD5E1;
     white-space: pre-wrap;
     word-break: break-word;
-    margin-bottom: 0.78rem;
+    margin-bottom: 0.72rem;
   }
 
   /* Responsive adjustments */
   @media (max-width: 900px) {
-    .ipa-hero { padding: 1.1rem 1.2rem; }
-    .ipa-hero h1 { font-size: 1.45rem; }
+    .ipa-hero { padding: 0.9rem 1.05rem; }
+    .ipa-hero h1 { font-size: 1.38rem; }
   }
   @media (max-width: 640px) {
-    .ipa-hero h1 { font-size: 1.25rem; }
+    .ipa-hero h1 { font-size: 1.2rem; }
     .ipa-table { font-size: 0.82rem; }
-    .ipa-table thead th, .ipa-table tbody td { padding: 0.58rem 0.65rem; }
-    [data-testid="stChatMessage"] { padding: 0.78rem 0.9rem; }
+    .ipa-table thead th, .ipa-table tbody td { padding: 0.55rem 0.62rem; }
+    [data-testid="stChatMessage"] { padding: 0.75rem 0.85rem; }
   }
 </style>
 """
 
-# Sanitizer-proof brand mark (pure CSS checkmark inside gradient tile)
 BRAND_ICON_HTML = '<div class="ipa-brand-check"></div>'
 
 # ----------------------------------------------------------------------------
-# Session state initialization
+# Session state initialization & guards
 # ----------------------------------------------------------------------------
 if "api_url" not in st.session_state:
     st.session_state.api_url = api_client.DEFAULT_API_URL
 if "qa_history" not in st.session_state:
-    # Separate conversation history per policy_id so chats never mix
     st.session_state.qa_history = {}
 if "last_comparison" not in st.session_state:
     st.session_state.last_comparison = None
 if "retrieval_mode" not in st.session_state:
     st.session_state.retrieval_mode = "hybrid"
+if "confirm_delete_id" not in st.session_state:
+    st.session_state.confirm_delete_id = None
+if "last_upload_sig" not in st.session_state:
+    st.session_state.last_upload_sig = None
 
 
 # ----------------------------------------------------------------------------
-# Safe Markdown / table formatting helpers (frontend only — zero prompt changes)
+# Deduplication & safe Markdown table rendering helpers
 # ----------------------------------------------------------------------------
+def _dedupe_policies(items: list[dict]) -> list[dict]:
+    """Deduplicate policies by unique `id` and PDF `sha256` hash (never by display name).
+
+    Assumes the API returns newest-first ordering so the latest record wins if
+    an older backend still contains duplicate entries.
+    """
+    seen_ids: set[str] = set()
+    seen_hashes: set[str] = set()
+    unique: list[dict] = []
+    for pol in items:
+        pid = pol.get("id")
+        if not pid or pid in seen_ids:
+            continue
+        file_hash = pol.get("sha256")
+        if file_hash and file_hash in seen_hashes:
+            continue
+        seen_ids.add(pid)
+        if file_hash:
+            seen_hashes.add(file_hash)
+        unique.append(pol)
+    return unique
+
+
 _BR_RE = re.compile(r"&lt;br\s*/?&gt;|<br\s*/?>", re.IGNORECASE)
 _MONEY_RE = re.compile(
     r"(\b(?:USD|EUR|GBP|INR|\$)\s?[\d,]+(?:\.\d+)?\b|\b\d+(?:\.\d+)?\s?%|\b\d+\s+(?:months?|days?|hours?|business days?|years?)\b)",
@@ -615,7 +664,7 @@ def _render_table_html(header: list[str], rows: list[list[str]]) -> str:
 
 
 def render_formatted_answer(answer_text: str):
-    """Render AI markdown cleanly: real line breaks for <br>, polished fintech tables, safe HTML."""
+    """Render AI markdown cleanly: real line breaks for <br>, fintech tables, safe HTML."""
     normalized = _norm_brackets(answer_text or "")
     lines = normalized.splitlines()
     i = 0
@@ -656,11 +705,11 @@ def _cached_health(api_url: str) -> dict:
 
 
 def fetch_backend_state():
-    """Fetch backend health and indexed policies list."""
+    """Fetch backend health and deduplicated indexed policies list."""
     api_url = st.session_state.api_url
     try:
         info = _cached_health(api_url)
-        items = api_client.list_policies(base_url=api_url)
+        items = _dedupe_policies(api_client.list_policies(base_url=api_url))
         return info, items, None
     except api_client.BackendError as exc:
         _cached_health.clear()
@@ -670,6 +719,12 @@ def fetch_backend_state():
 def queue_question(text: str):
     """Callback for quick-question suggestion buttons."""
     st.session_state["pending_question"] = text
+
+
+def clear_active_chat(policy_id: str):
+    """Callback to reset conversation history for the selected policy only."""
+    st.session_state.qa_history[policy_id] = []
+    st.session_state.pop("pending_question", None)
 
 
 def render_citations(sources: list[dict], heading: str = "Source citations & exact clauses"):
@@ -741,8 +796,75 @@ def _comparison_overview_df(comp: dict) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
+def _toggle_confirm_delete(policy_id: str | None):
+    """Callback to open or close the inline delete confirmation prompt."""
+    st.session_state.confirm_delete_id = (
+        None if st.session_state.confirm_delete_id == policy_id else policy_id
+    )
+
+
+@st.fragment
+def render_sidebar_policy_cards(items: list[dict], api_url: str):
+    """Render sidebar indexed policy cards with isolated two-step delete confirmation."""
+    st.html(f'<div class="ipa-side-label">Indexed policies ({len(items)})</div>')
+    if not items:
+        st.caption("No policies uploaded yet. Add a PDF above to get started.")
+        return
+
+    for pol in items:
+        pid = pol["id"]
+        pname = str(pol["name"])
+        pfile = str(pol["filename"])
+        col_card, col_del = st.columns([5.2, 0.9], vertical_alignment="center", gap="small")
+        col_card.html(
+            '<div class="ipa-policy-card">'
+            f'<div class="ipa-policy-name" title="{html.escape(pname)}">{html.escape(pname)}</div>'
+            f'<div class="ipa-policy-file" title="{html.escape(pfile)}">{html.escape(pfile)}</div>'
+            '<div class="ipa-policy-meta">'
+            f'<span class="ipa-chip ipa-chip-blue">{int(pol["pages"])} pages</span>'
+            f'<span class="ipa-chip">{int(pol["chunks"])} chunks</span>'
+            "</div></div>"
+        )
+        col_del.button(
+            "×",
+            key=f"del_pol_{pid}",
+            help=f"Remove '{pname}' from indexed policies",
+            type="tertiary",
+            on_click=_toggle_confirm_delete,
+            args=(pid,),
+        )
+
+        if st.session_state.confirm_delete_id == pid:
+            st.html(f'<div class="ipa-del-prompt">Remove "{html.escape(pname)}"?</div>')
+            c_yes, c_no = st.columns(2, gap="small")
+            if c_yes.button(
+                "Confirm",
+                key=f"confirm_del_{pid}",
+                type="primary",
+                width="stretch",
+                help="Permanently remove this policy and its isolated vector index",
+            ):
+                try:
+                    api_client.delete_policy(pid, base_url=api_url)
+                    st.session_state.qa_history.pop(pid, None)
+                    st.session_state.confirm_delete_id = None
+                    st.session_state.last_upload_sig = None
+                    st.toast(f"Removed {pname}", icon=":material/delete:")
+                    st.rerun(scope="app")
+                except api_client.BackendError as exc:
+                    st.error(str(exc), icon=":material/error:")
+            c_no.button(
+                "Cancel",
+                key=f"cancel_del_{pid}",
+                type="secondary",
+                width="stretch",
+                on_click=_toggle_confirm_delete,
+                args=(None,),
+            )
+
+
 # ----------------------------------------------------------------------------
-# Inject CSS & fetch live backend state
+# Inject CSS & fetch single source of truth from backend
 # ----------------------------------------------------------------------------
 st.html(CUSTOM_CSS)
 health_info, policy_list, backend_error = fetch_backend_state()
@@ -750,12 +872,26 @@ health_info, policy_list, backend_error = fetch_backend_state()
 if health_info and st.session_state.retrieval_mode not in RETRIEVAL_MODES:
     st.session_state.retrieval_mode = health_info.get("retrieval_mode", "hybrid")
 
+policy_by_id = {p["id"]: p for p in policy_list}
+policy_ids = [p["id"] for p in policy_list]
+
+# Sanitize persisted session state if policies were deleted externally or in sidebar
+if st.session_state.confirm_delete_id and st.session_state.confirm_delete_id not in policy_by_id:
+    st.session_state.confirm_delete_id = None
+if policy_ids and st.session_state.get("ask_policy_id") not in policy_by_id:
+    st.session_state["ask_policy_id"] = policy_ids[0]
+if st.session_state.last_comparison:
+    comp_a = st.session_state.last_comparison.get("policy_a", {}).get("policy_id")
+    comp_b = st.session_state.last_comparison.get("policy_b", {}).get("policy_id")
+    if comp_a not in policy_by_id or comp_b not in policy_by_id:
+        st.session_state.last_comparison = None
+
 total_policies = len(policy_list)
 total_pages = sum(int(p.get("pages", 0)) for p in policy_list)
 host_label = re.sub(r"^https?://", "", st.session_state.api_url).rstrip("/")
 
 # ----------------------------------------------------------------------------
-# Sidebar: brand, backend status, PDF upload, indexed policy cards, settings
+# Sidebar: brand, backend status, PDF upload, deduplicated policy cards, settings
 # ----------------------------------------------------------------------------
 with st.sidebar:
     st.html(
@@ -790,13 +926,19 @@ with st.sidebar:
         type=["pdf"],
         accept_multiple_files=False,
         key="policy_uploader",
-        help="Text-based PDFs only. Empty, non-PDF, or scanned image PDFs are rejected.",
+        help="Text-based PDFs only. Duplicate files are detected by SHA-256 content hash.",
     )
     custom_name = st.text_input(
         "Policy display name (optional)",
         placeholder="e.g. Aurora Shield Basic",
         key="policy_display_name",
     )
+
+    upload_sig = None
+    if uploaded_file is not None:
+        raw_bytes = uploaded_file.getvalue()
+        upload_sig = f"{uploaded_file.name}:{len(raw_bytes)}:{hashlib.sha256(raw_bytes).hexdigest()}"
+
     if st.button(
         "Upload and index",
         icon=":material/upload_file:",
@@ -805,55 +947,37 @@ with st.sidebar:
         key="upload_policy_btn",
         disabled=uploaded_file is None or bool(backend_error),
     ):
-        with st.spinner(f"Validating & indexing {uploaded_file.name}…"):
-            try:
-                created = api_client.upload_policy(
-                    filename=uploaded_file.name,
-                    data=uploaded_file.getvalue(),
-                    policy_name=custom_name,
-                    base_url=st.session_state.api_url,
-                )
-                st.toast(f"Indexed {created['name']}", icon=":material/task_alt:")
-                st.rerun()
-            except api_client.BackendError as exc:
-                st.error(str(exc), title="Upload rejected", icon=":material/error:")
+        if upload_sig and upload_sig == st.session_state.last_upload_sig:
+            st.toast("This PDF was already uploaded in this session.", icon=":material/info:")
+        else:
+            with st.spinner(f"Validating & indexing {uploaded_file.name}…"):
+                try:
+                    created = api_client.upload_policy(
+                        filename=uploaded_file.name,
+                        data=uploaded_file.getvalue(),
+                        policy_name=custom_name,
+                        base_url=st.session_state.api_url,
+                    )
+                    st.session_state.last_upload_sig = upload_sig
+                    st.session_state["ask_policy_id"] = created["id"]
+                    if created.get("already_indexed"):
+                        st.toast(
+                            f"Already indexed as '{created['name']}' — skipped duplicate.",
+                            icon=":material/info:",
+                        )
+                    else:
+                        st.toast(f"Indexed {created['name']}", icon=":material/task_alt:")
+                    st.rerun()
+                except api_client.BackendError as exc:
+                    st.error(str(exc), title="Upload rejected", icon=":material/error:")
 
-    st.html(f'<div class="ipa-side-label">Indexed policies ({total_policies})</div>')
-    if not policy_list:
-        st.caption("No policies uploaded yet. Add a PDF above to get started.")
-    for pol in policy_list:
-        col_card, col_del = st.columns([5.2, 0.9], vertical_alignment="center", gap="small")
-        col_card.html(
-            '<div class="ipa-policy-card">'
-            f'<div class="ipa-policy-name">{html.escape(str(pol["name"]))}</div>'
-            f'<div class="ipa-policy-file">{html.escape(str(pol["filename"]))}</div>'
-            '<div class="ipa-policy-meta">'
-            f'<span class="ipa-chip ipa-chip-blue">{int(pol["pages"])} pages</span>'
-            f'<span class="ipa-chip">{int(pol["chunks"])} chunks</span>'
-            "</div></div>"
-        )
-        if col_del.button(
-            "×",
-            key=f"del_pol_{pol['id']}",
-            help=f"Remove {pol['name']}",
-            type="tertiary",
-        ):
-            try:
-                api_client.delete_policy(pol["id"], base_url=st.session_state.api_url)
-                st.session_state.qa_history.pop(pol["id"], None)
-                st.toast(f"Removed {pol['name']}", icon=":material/delete:")
-                st.rerun()
-            except api_client.BackendError as exc:
-                st.error(str(exc), icon=":material/error:")
+    render_sidebar_policy_cards(policy_list, st.session_state.api_url)
 
     st.space("small")
     with st.expander("Settings", icon=":material/settings:", expanded=False):
-        default_mode = health_info.get("retrieval_mode", "hybrid") if health_info else "hybrid"
-        mode_index = RETRIEVAL_MODES.index(default_mode) if default_mode in RETRIEVAL_MODES else 1
         st.selectbox(
             "Retrieval mode",
             options=RETRIEVAL_MODES,
-            index=mode_index,
             key="retrieval_mode",
             help="rerank = hybrid + cross-encoder; hybrid = vector + BM25; mmr = diverse; sim = vector only.",
         )
@@ -872,7 +996,7 @@ with st.sidebar:
         )
 
 # ----------------------------------------------------------------------------
-# Main Dashboard: hero header, KPI metric cards, disclaimer
+# Main Dashboard: compact hero header, KPI metric cards, disclaimer
 # ----------------------------------------------------------------------------
 st.html(
     """
@@ -905,9 +1029,6 @@ tab_ask, tab_compare = st.tabs(
     [":material/chat: Ask a policy", ":material/compare_arrows: Compare two policies"]
 )
 
-policy_by_id = {p["id"]: p for p in policy_list}
-policy_ids = [p["id"] for p in policy_list]
-
 # ----------------------------------------------------------------------------
 # Tab 1: Ask a Policy (ChatGPT-style conversation interface)
 # ----------------------------------------------------------------------------
@@ -923,7 +1044,7 @@ with tab_ask:
         )
     else:
         with st.container(border=False):
-            col_sel, col_clear = st.columns([5, 1.25], vertical_alignment="bottom")
+            col_sel, col_clear = st.columns([5.2, 1.15], vertical_alignment="bottom")
             selected_id = col_sel.selectbox(
                 "Active policy",
                 options=policy_ids,
@@ -931,15 +1052,15 @@ with tab_ask:
                 key="ask_policy_id",
             )
             history = st.session_state.qa_history.setdefault(selected_id, [])
-            if col_clear.button(
+            col_clear.button(
                 "Clear chat",
-                icon=":material/delete_sweep:",
                 key="clear_chat_btn",
+                on_click=clear_active_chat,
+                args=(selected_id,),
                 width="stretch",
                 disabled=not history,
-            ):
-                st.session_state.qa_history[selected_id] = []
-                st.rerun()
+                help="Clear conversation history for this policy",
+            )
 
             with st.container(horizontal=True):
                 for label, icon, prompt_text in ASK_QUICK_TOPICS:
@@ -958,8 +1079,8 @@ with tab_ask:
             st.html(
                 '<div class="ipa-empty">'
                 f'<div class="ipa-empty-title">Ready to answer questions about {html.escape(sel_meta["name"])}</div>'
-                f'<div class="ipa-empty-sub">{int(sel_meta["pages"])} pages indexed in an isolated vector store. '
-                'Select a quick question above or type your own below.</div></div>'
+                f'<div class="ipa-empty-sub">{int(sel_meta["pages"])} pages indexed in an isolated store. '
+                'Select a quick topic above or ask below.</div></div>'
             )
 
         for msg in history:

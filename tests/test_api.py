@@ -112,6 +112,17 @@ def test_upload_ask_not_found_compare_and_delete_flow(monkeypatch):
     assert up_b.status_code == 201
     pol_b = up_b.json()
 
+    # Re-uploading identical PDF bytes returns HTTP 200 with existing policy (no duplicate card/index)
+    dup_b = client.post(
+        "/policies/upload",
+        files={"file": (SAMPLE_B.name, SAMPLE_B.read_bytes(), "application/pdf")},
+        data={"policy_name": "second"},
+    )
+    assert dup_b.status_code == 200
+    assert dup_b.json()["id"] == pol_b["id"]
+    assert dup_b.json()["already_indexed"] is True
+    assert len(client.get("/policies").json()) == 2
+
     # Mock LLM responses
     def fake_llm(prompt, **kwargs):
         if "space tourism" in prompt.lower():

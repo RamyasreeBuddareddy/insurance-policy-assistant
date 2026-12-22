@@ -21,6 +21,7 @@ from typing import Optional
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 import policies as store
@@ -121,6 +122,8 @@ class PolicyInfo(BaseModel):
     pages: int
     chunks: int
     created: str
+    sha256: Optional[str] = None
+    already_indexed: bool = False
 
 
 class HistoryMessage(BaseModel):
@@ -189,10 +192,10 @@ def health():
 
 @app.get("/policies", response_model=list[PolicyInfo])
 def list_policies():
-    return store.recent_first(store.load_all())
+    return store.dedupe_recent_first(store.load_all())
 
 
-def _index_uploaded_pdf(pid: str, dest: Path, raw_name: str, display_name: str) -> dict:
+def _index_uploaded_pdf(pid: str, dest: Path, raw_name: str, display_name: str, file_hash: str) -> dict:
     """Blocking PDF validation + FAISS embedding helper run in a worker thread."""
     pages = RAG.load_pdf(dest, policy_name=display_name)
     kb = RAG.KnowledgeBase(store.index_path(pid))
@@ -207,6 +210,7 @@ def _index_uploaded_pdf(pid: str, dest: Path, raw_name: str, display_name: str) 
         pages=len(pages),
         chunks=chunk_count,
         policy_id=pid,
+        sha256=file_hash,
     )
 
 
@@ -215,7 +219,12 @@ async def upload_policy(
     file: UploadFile = File(...),
     policy_name: Optional[str] = Form(default=None),
 ):
-    """Validate an uploaded PDF and index it into its own isolated FAISS store."""
+    """Validate an uploaded PDF and index it into its own isolated FAISS store.
+
+    Deduplicates by PDF content SHA-256 hash: re-uploading identical PDF bytes
+    returns HTTP 200 with the existing record (`already_indexed: true`) rather
+    than creating a duplicate policy card or duplicate index.
+    """
     raw_name = Path(file.filename or "").name
     if not raw_name:
         raise HTTPException(status_code=400, detail="Missing filename on uploaded file.")
@@ -236,6 +245,13 @@ async def upload_policy(
             detail=f"Invalid PDF file '{raw_name}': missing PDF header. Please upload a genuine PDF document.",
         )
 
+    file_hash = store.compute_sha256(data)
+    existing = store.find_by_sha256(store.load_all(), file_hash)
+    if existing is not None:
+        merged = {**existing, "sha256": existing.get("sha256") or file_hash, "already_indexed": True}
+        payload = PolicyInfo(**merged)
+        return JSONResponse(status_code=200, content=payload.model_dump())
+
     pid = store.make_policy_id()
     display_name = (policy_name or "").strip() or Path(raw_name).stem.replace("_", " ").strip()
     dest = store.files_dir(pid) / raw_name
@@ -243,7 +259,7 @@ async def upload_policy(
 
     try:
         # Run blocking PDF parsing + embedding off the asyncio event loop so /health stays responsive
-        return await run_in_threadpool(_index_uploaded_pdf, pid, dest, raw_name, display_name)
+        return await run_in_threadpool(_index_uploaded_pdf, pid, dest, raw_name, display_name, file_hash)
     except ValueError as exc:
         shutil.rmtree(store.policy_dir(pid), ignore_errors=True)
         clear_kb_cache(pid)
