@@ -86,6 +86,7 @@ def test_answer_policy_citations_and_clause_omission(tmp_path, monkeypatch):
 
     assert res_a["not_found"] is False
     assert res_a["failed"] is False
+    assert res_a["has_clause_numbers"] is True
     assert len(res_a["sources"]) >= 1
     src_a = res_a["sources"][0]
     assert src_a["policy_name"] == "Aurora Shield Basic"
@@ -104,6 +105,7 @@ def test_answer_policy_citations_and_clause_omission(tmp_path, monkeypatch):
     monkeypatch.setattr(RAG, "get_llm", lambda name: FakeLLM(fake_invoke_b))
     res_b = RAG.answer_policy(kb_b, "Horizon Care Plus", "What is the waiting period for pre-existing conditions?", mode="hybrid")
 
+    assert res_b["has_clause_numbers"] is False
     assert res_b["sources"][0]["policy_name"] == "Horizon Care Plus"
     assert res_b["sources"][0]["page"] == 3
     assert res_b["sources"][0]["clause"] is None

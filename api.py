@@ -144,6 +144,7 @@ class PolicyAnswer(BaseModel):
     answer: str
     not_found: bool
     failed: bool = False
+    has_clause_numbers: Optional[bool] = None
     sources: list[Citation] = Field(default_factory=list)
     disclaimer: str = (
         "Informational only. Always verify details against the insurer's official policy document."
@@ -300,6 +301,7 @@ def ask_policy(req: AskRequest):
         answer=res["answer"],
         not_found=res["not_found"],
         failed=res["failed"],
+        has_clause_numbers=res.get("has_clause_numbers"),
         sources=res["sources"],
     )
 
@@ -326,6 +328,7 @@ def compare_policies(req: CompareRequest):
             answer=res["policy_a"]["answer"],
             not_found=res["policy_a"]["not_found"],
             failed=res["policy_a"]["failed"],
+            has_clause_numbers=res["policy_a"].get("has_clause_numbers"),
             sources=res["policy_a"]["sources"],
         ),
         policy_b=PolicyAnswer(
@@ -334,6 +337,7 @@ def compare_policies(req: CompareRequest):
             answer=res["policy_b"]["answer"],
             not_found=res["policy_b"]["not_found"],
             failed=res["policy_b"]["failed"],
+            has_clause_numbers=res["policy_b"].get("has_clause_numbers"),
             sources=res["policy_b"]["sources"],
         ),
     )

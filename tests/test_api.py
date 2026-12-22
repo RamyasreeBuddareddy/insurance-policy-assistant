@@ -177,6 +177,8 @@ def test_upload_ask_not_found_compare_and_delete_flow(monkeypatch):
     cbody = cmp_res.json()
     assert cbody["policy_a"]["policy_name"] == "Aurora Shield Basic"
     assert cbody["policy_b"]["policy_name"] == "Horizon Care Plus"
+    assert cbody["policy_a"]["has_clause_numbers"] is True
+    assert cbody["policy_b"]["has_clause_numbers"] is False
     assert cbody["policy_a"]["sources"][0]["clause"] is not None
     assert cbody["policy_b"]["sources"][0]["clause"] is None
 

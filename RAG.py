@@ -885,7 +885,17 @@ def answer(kb: KnowledgeBase, query: str, mode: str = DEFAULT_MODE, history=None
     return text, docs
 
 
-def _build_answer_result(policy_name: str, text: str, docs) -> dict:
+def kb_has_clause_numbers(kb: KnowledgeBase) -> bool:
+    """Return True if any chunk in this policy's index contains explicit clause numbers."""
+    if kb.vector is None:
+        return False
+    for d in kb.vector.docstore._dict.values():
+        if d.metadata.get("clauses") or extract_clause_numbers(d.page_content):
+            return True
+    return False
+
+
+def _build_answer_result(policy_name: str, text: str, docs, has_clause_numbers: bool | None = None) -> dict:
     failed = text.startswith("All models failed")
     not_found = (not failed) and is_not_found(text)
     if failed or not_found:
@@ -898,6 +908,7 @@ def _build_answer_result(policy_name: str, text: str, docs) -> dict:
         "not_found": not_found,
         "failed": failed,
         "sources": sources,
+        "has_clause_numbers": has_clause_numbers,
     }
 
 
@@ -905,22 +916,23 @@ def answer_policy(kb: KnowledgeBase, policy_name: str, query: str,
                   mode: str = DEFAULT_MODE, history=None) -> dict:
     """Answer a question against ONE policy index and return structured citations."""
     text, docs = answer(kb, query, mode=mode, history=history, policy_name=policy_name)
-    return _build_answer_result(policy_name, text, docs)
+    return _build_answer_result(policy_name, text, docs, has_clause_numbers=kb_has_clause_numbers(kb))
 
 
 def compare_policies(kb_a: KnowledgeBase, name_a: str, kb_b: KnowledgeBase, name_b: str,
                      topic: str, mode: str = DEFAULT_MODE) -> dict:
     """Compare two policies on a topic using completely separate index lookups."""
     def query_one(kb: KnowledgeBase, name: str) -> dict:
+        has_clauses = kb_has_clause_numbers(kb)
         if kb.searcher is None:
-            return _build_answer_result(name, NOT_FOUND_TEXT, [])
+            return _build_answer_result(name, NOT_FOUND_TEXT, [], has_clause_numbers=has_clauses)
 
         def run(cap, _use_history, mt):
             docs = retrieve(kb, topic, mode=mode, k=8, max_chars=cap)
             return call_llm(compare_topic_prompt(topic, name, docs), max_tokens=mt), docs
 
         text, docs = _shrinking(run)
-        return _build_answer_result(name, text, docs)
+        return _build_answer_result(name, text, docs, has_clause_numbers=has_clauses)
 
     return {
         "topic": topic,

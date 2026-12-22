@@ -769,6 +769,44 @@ def render_policy_answer(result: dict, card_badge: str | None = None):
     render_citations(result.get("sources") or [])
 
 
+def _clause_in_text(clause: str, text: str) -> bool:
+    """True when `clause` appears verbatim in `text` with strict numeric boundaries.
+
+    Prevents false positives such as 'Clause 3.2' matching 'Clause 3.20' or 'Clause 3.2.1'.
+    Allows trailing sentence punctuation like 'Clause 3.2.' or '[Policy p.3, Clause 3.2]'.
+    """
+    if not clause or not text:
+        return False
+    parts = [re.escape(p) for p in clause.strip().split()]
+    pattern = r"(?<![\w.])" + r"\s+".join(parts) + r"(?![\d]|\.\d)"
+    return bool(re.search(pattern, text, re.IGNORECASE))
+
+
+def _cited_clauses_for_result(res: dict) -> list[str]:
+    """Return clauses that are BOTH cited in the answer text AND present in source text."""
+    sources = res.get("sources") or []
+    answer_text = _norm_brackets(str(res.get("answer") or ""))
+    if not sources or not answer_text:
+        return []
+
+    cited: list[str] = []
+    seen: set[str] = set()
+    for s in sources:
+        src_text = str(s.get("text") or "")
+        candidates = list(s.get("clauses") or [])
+        if not candidates and s.get("clause"):
+            candidates = [c.strip() for c in str(s["clause"]).split(",") if c.strip()]
+        for clause in candidates:
+            key = clause.strip().lower()
+            if not key or key in seen:
+                continue
+            # Keep only clauses that actually exist in the source text and are cited in the answer
+            if _clause_in_text(clause, src_text) and _clause_in_text(clause, answer_text):
+                seen.add(key)
+                cited.append(clause.strip())
+    return cited
+
+
 def _comparison_overview_df(comp: dict) -> pd.DataFrame:
     """Build a structured factual summary table strictly from returned API citations."""
     records = []
@@ -777,21 +815,34 @@ def _comparison_overview_df(comp: dict) -> pd.DataFrame:
         sources = res.get("sources") or []
         if res.get("failed"):
             status = "Error"
+            pages_cell = "—"
+            clauses_cell = "—"
         elif res.get("not_found"):
             status = "Not found in policy"
+            pages_cell = "—"
+            clauses_cell = "—"
         else:
             status = "Found in policy"
-        pages = sorted({f"p.{s['page']}" for s in sources})
-        clauses = []
-        for s in sources:
-            if s.get("clause") and s["clause"] not in clauses:
-                clauses.append(s["clause"])
+            pages = sorted({f"p.{s['page']}" for s in sources})
+            pages_cell = ", ".join(pages) if pages else "—"
+
+            cited_clauses = _cited_clauses_for_result(res)
+            if cited_clauses:
+                clauses_cell = ", ".join(cited_clauses)
+            else:
+                pdf_has_clauses = res.get("has_clause_numbers")
+                if pdf_has_clauses is None:
+                    pdf_has_clauses = any(
+                        bool(s.get("clauses") or s.get("clause")) for s in sources
+                    )
+                clauses_cell = "None cited" if pdf_has_clauses else "No clause numbers in PDF"
+
         records.append({
             "Slot": label,
             "Policy Name": res["policy_name"],
             "Topic Status": status,
-            "Pages Cited": ", ".join(pages) if pages else "—",
-            "Clauses Cited": ", ".join(clauses) if clauses else "No clause numbers in PDF",
+            "Pages Cited": pages_cell,
+            "Clauses Cited": clauses_cell,
         })
     return pd.DataFrame(records)
 
