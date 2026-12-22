@@ -1,15 +1,29 @@
 services:
-  notes-assistant:
+  api:
     build: .
     env_file:
       - .env
     environment:
-      - NOTES_DATA_DIR=/app/data
+      - POLICY_DATA_DIR=/app/data
+    command: ["uvicorn", "api:app", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - policy_data:/app/data
+    restart: unless-stopped
+
+  ui:
+    build: .
+    env_file:
+      - .env
+    environment:
+      - API_BASE_URL=http://api:8000
+    command: ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
     ports:
       - "8501:8501"
-    volumes:
-      - notes_data:/app/data
+    depends_on:
+      - api
     restart: unless-stopped
 
 volumes:
-  notes_data:
+  policy_data:

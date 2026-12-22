@@ -1,19 +1,28 @@
-"""Notes Assistant - core engine.
+"""Insurance Policy Assistant - RAG core engine.
 
-* load_file()        reads PDF / DOCX / PPTX / TXT / MD into page-like pieces
-* KnowledgeBase      one saved vector index per chat; files can be added/removed
-* Searcher           4 retrieval modes: sim, mmr, hybrid, rerank (+ neighbour chunks)
-* answer / summarize / make_quiz   LLM tasks with page-level citations
+Adapted from an earlier PDF question-answering app (Notes Assistant).
 
-.env settings (all optional except the key):
+Key pieces:
+* load_pdf()             validates and reads ONLY text-based PDFs (rejects non-PDF,
+                         empty, corrupted, and scanned/image-only PDFs)
+* extract_clause_numbers() detects explicit clause numbers ONLY if the PDF has them
+* KnowledgeBase          one isolated FAISS vector index per policy
+* Searcher               4 retrieval modes: sim, mmr, hybrid, rerank (+ neighbours)
+* answer_policy()        strictly grounded Q&A with exact clause citations or
+                         "Not found in this policy."
+* compare_policies()     independent side-by-side lookup across two policy indexes
+
+.env settings (all optional except the API key for your chosen provider):
+    LLM_PROVIDER=groq          # groq | gemini
+    GROQ_API_KEY=...
     GEMINI_API_KEY=...
-    LLM_MODELS=gemini-3.7-flash,gemini-3.6-flash,gemini-3.5-flash-lite   # tried in order
-    RETRIEVAL_MODE=rerank        # sim | mmr | hybrid | rerank
+    RETRIEVAL_MODE=rerank      # sim | mmr | hybrid | rerank
+    EMBED_PROVIDER=local       # local | gemini
     CHUNK_SIZE=1000
     CHUNK_OVERLAP=150
     EXPAND_NEIGHBORS=1
 """
-import itertools
+import importlib.util
 import json
 import logging
 import os
@@ -35,45 +44,44 @@ logger = logging.getLogger(__name__)
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-VERSION = "2026-11-07-shrink-413"  # shown by diagnose.py so you can check you have the latest file
-PDF_PATH = os.environ.get("PDF_PATH", "BREVORA_COMPLETE_PROJECT_GUIDE.pdf")  # used by eval
+VERSION = "2026-12-22-insurance-rag"
 CHUNK_SIZE = int(os.environ.get("CHUNK_SIZE", 1000))
 CHUNK_OVERLAP = int(os.environ.get("CHUNK_OVERLAP", 150))
 DEFAULT_MODE = os.environ.get("RETRIEVAL_MODE", "rerank")
-LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "gemini").lower()  # gemini | groq
+LLM_PROVIDER = os.environ.get("LLM_PROVIDER", "groq").lower()  # groq | gemini
 if LLM_PROVIDER == "groq":
     _models = os.environ.get("GROQ_MODELS", "openai/gpt-oss-120b,llama-3.3-70b-versatile")
 else:
-    _models = os.environ.get("LLM_MODELS", os.environ.get("LLM_MODEL", "gemini-3.8-flash"))
+    _models = os.environ.get("LLM_MODELS", os.environ.get("LLM_MODEL", "gemini-2.5-flash"))
 LLM_MODELS = [m.strip() for m in _models.split(",") if m.strip()]
 LLM_MODEL = LLM_MODELS[0]
 
-# Groq has no embedding models: with Groq we embed locally (free, no rate limit).
+# Groq has no embedding endpoint, so default to local free embeddings when using Groq.
 EMBED_PROVIDER = os.environ.get(
     "EMBED_PROVIDER", "local" if LLM_PROVIDER == "groq" else "gemini"
 ).lower()  # local | gemini
 EMBED_MODEL = "gemini-embedding-001"
 LOCAL_EMBED_MODEL = os.environ.get("LOCAL_EMBED_MODEL", "BAAI/bge-small-en-v1.5")
 EMBED_ID = f"gemini:{EMBED_MODEL}" if EMBED_PROVIDER == "gemini" else f"local:{LOCAL_EMBED_MODEL}"
-QUERY_PREFIX = "Represent this sentence for searching relevant passages: "  # bge models
-# Groq's free tier allows few tokens per minute, so cap the context sent per question.
+QUERY_PREFIX = "Represent this sentence for searching relevant passages: "  # recommended for bge
 MAX_CONTEXT_CHARS = int(os.environ.get("MAX_CONTEXT_CHARS", 9000 if LLM_PROVIDER == "groq" else 0))
 RERANK_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 TOP_K = 6
 EXPAND_NEIGHBORS = os.environ.get("EXPAND_NEIGHBORS", "1") == "1"
 EXPAND_TOP_N = 3
 EMBED_BATCH = 16
-# Free tier allows ~30,000 embedding tokens per minute; stay safely below it.
 EMBED_TOKENS_PER_MIN = int(os.environ.get("EMBED_TOKENS_PER_MIN", 22000))
 
 MODES = ("sim", "mmr", "hybrid", "rerank")
-SUPPORTED_TYPES = ["pdf", "docx", "pptx", "txt", "md"]
+SUPPORTED_TYPES = ["pdf"]
+NOT_FOUND_TEXT = "Not found in this policy."
+MIN_PDF_TEXT_CHARS = 15  # below this across an entire PDF usually means scanned/image-only
 
 _embeddings = None
 
 
 class LocalEmbeddings(Embeddings):
-    """Sentence-transformers model running on your own computer."""
+    """Sentence-Transformers model running locally (no API key or rate limit)."""
 
     def __init__(self, model_name=LOCAL_EMBED_MODEL):
         from sentence_transformers import SentenceTransformer
@@ -107,114 +115,161 @@ def get_embeddings():
 
 
 # ----------------------------------------------------------------------------
-# Reading files
+# PDF validation, loading, and clause number detection
 # ----------------------------------------------------------------------------
-def _pseudo_pages(text, size=3000):
-    """Split plain text into ~page-sized pieces at paragraph boundaries."""
-    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
-    pages, cur = [], ""
-    for p in paras:
-        if cur and len(cur) + len(p) > size:
-            pages.append(cur)
-            cur = ""
-        cur += ("\n\n" if cur else "") + p
-    if cur:
-        pages.append(cur)
-    return pages
+# Matches explicit labels like "Clause 3.2", "Section 4.1.2", or "Article 2"
+_CLAUSE_KEYWORD_RE = re.compile(
+    r"\b(Clause|Section|Article)\s+(\d+(?:\.\d+)*)\b",
+    re.IGNORECASE,
+)
+# Matches line-start dotted clause headings like "2.1 Exclusions" (never bare integers)
+_CLAUSE_DOTTED_RE = re.compile(
+    r"(?m)^\s*(\d+(?:\.\d+)+)[.)]?\s+[A-Z]",
+)
 
 
-def _doc(text, name, index, label):
-    return Document(
-        page_content=text, metadata={"source": name, "page": index, "label": label}
-    )
+def extract_clause_numbers(text: str) -> list[str]:
+    """Return unique clause numbers found verbatim in `text` (empty list if none).
+
+    Only detects explicit patterns such as 'Clause 3.2', 'Section 4.1', or a
+    dotted heading like '2.1 Exclusions'. Never invents a clause number.
+    """
+    found = []
+    seen = set()
+
+    for m in _CLAUSE_KEYWORD_RE.finditer(text or ""):
+        label = f"{m.group(1).title()} {m.group(2)}"
+        key = label.lower()
+        if key not in seen:
+            seen.add(key)
+            found.append(label)
+
+    for m in _CLAUSE_DOTTED_RE.finditer(text or ""):
+        num = m.group(1)
+        # Skip if already captured as part of a keyword match like "Clause 2.1"
+        if any(f.endswith(f" {num}") for f in found):
+            continue
+        if num not in seen:
+            seen.add(num)
+            found.append(num)
+
+    return found
 
 
-def load_file(path):
-    """Return a list of Documents (one per page / slide / part) with a citation label."""
+def _doc(text: str, name: str, index: int, label: str, policy_name: str | None = None) -> Document:
+    meta = {"source": name, "page": index, "label": label}
+    if policy_name:
+        meta["policy_name"] = policy_name
+    return Document(page_content=text, metadata=meta)
+
+
+def load_pdf(path, policy_name: str | None = None) -> list[Document]:
+    """Validate and load a text-based PDF into one Document per non-empty page.
+
+    Raises ValueError with a clear message for non-PDF, empty, corrupted,
+    password-protected, or scanned (image-only) PDFs.
+    """
     path = Path(path)
-    ext, name = path.suffix.lower().lstrip("."), path.name
+    name = path.name
+    ext = path.suffix.lower()
+
+    if ext != ".pdf":
+        raise ValueError(
+            f"Unsupported file type '{ext or 'none'}'. Only PDF (.pdf) insurance policies are allowed."
+        )
+    if not path.exists():
+        raise ValueError(f"File not found: {name}")
+    if path.stat().st_size == 0:
+        raise ValueError(f"The uploaded PDF '{name}' is empty (0 bytes).")
+
+    # Verify the file actually starts with a PDF magic header (catches renamed files)
+    with path.open("rb") as fh:
+        header = fh.read(5)
+    if header != b"%PDF-":
+        raise ValueError(
+            f"Invalid PDF file '{name}': missing PDF header. Please upload a genuine PDF document."
+        )
+
+    try:
+        raw_pages = PyPDFLoader(str(path)).load()
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError(
+            f"Could not read PDF '{name}'. It may be corrupted or password-protected. ({type(exc).__name__})"
+        ) from exc
+
+    if not raw_pages:
+        raise ValueError(f"The PDF '{name}' has no pages.")
+
     docs = []
+    for i, page_doc in enumerate(raw_pages):
+        cleaned = (page_doc.page_content or "").strip()
+        if cleaned:
+            docs.append(_doc(cleaned, name, i, f"p.{i + 1}", policy_name=policy_name))
 
-    if ext == "pdf":
-        for i, d in enumerate(PyPDFLoader(str(path)).load()):
-            if d.page_content.strip():
-                docs.append(_doc(d.page_content.strip(), name, i, f"p.{i + 1}"))
-    elif ext == "pptx":
-        from pptx import Presentation
+    total_chars = sum(len(d.page_content) for d in docs)
+    if not docs or total_chars < MIN_PDF_TEXT_CHARS:
+        raise ValueError(
+            f"No readable text found in '{name}'. It appears to be an empty or scanned image PDF. "
+            "Please upload a text-based PDF (OCR is not supported)."
+        )
 
-        for i, slide in enumerate(Presentation(str(path)).slides):
-            parts = [
-                s.text_frame.text for s in slide.shapes
-                if s.has_text_frame and s.text_frame.text.strip()
-            ]
-            if parts:
-                docs.append(_doc("\n".join(parts), name, i, f"slide {i + 1}"))
-    elif ext == "docx":
-        from docx import Document as DocxDocument
-
-        d = DocxDocument(str(path))
-        lines = [p.text for p in d.paragraphs if p.text.strip()]
-        for table in d.tables:
-            for row in table.rows:
-                lines.append(" | ".join(c.text.strip() for c in row.cells))
-        for i, page in enumerate(_pseudo_pages("\n\n".join(lines))):
-            docs.append(_doc(page, name, i, f"part {i + 1}"))
-    elif ext in ("txt", "md"):
-        text = path.read_text(encoding="utf-8", errors="replace")
-        for i, page in enumerate(_pseudo_pages(text)):
-            docs.append(_doc(page, name, i, f"part {i + 1}"))
-    else:
-        raise ValueError(f"Unsupported file type: .{ext}")
-
-    if not docs:
-        raise ValueError(f"No readable text found in {name} (is it a scanned PDF?).")
     return docs
 
 
-def loc(doc):
-    """Citation label such as 'p.12' or 'slide 3' (old indexes: page number + 1)."""
+def load_file(path, policy_name: str | None = None) -> list[Document]:
+    """Alias for load_pdf (kept for compatibility)."""
+    return load_pdf(path, policy_name=policy_name)
+
+
+def loc(doc: Document) -> str:
+    """Citation label such as 'p.1'."""
     return doc.metadata.get("label") or f"p.{doc.metadata.get('page', 0) + 1}"
 
 
-def src(doc):
+def page_number(doc: Document) -> int:
+    """1-based page number."""
+    return int(doc.metadata.get("page", 0)) + 1
+
+
+def src(doc: Document) -> str:
     return os.path.basename(doc.metadata.get("source", "unknown"))
 
 
-def _key(doc):
+def _key(doc: Document):
     return (src(doc), doc.metadata.get("page"), doc.page_content)
 
 
-def _tokens(text):
+def _tokens(text: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", text.lower())
 
 
 _TOC_LINE = re.compile(
-    r"(?:\.\s?){3,}\s*\d{1,4}\s*$"                                   # dot leaders ..... 12
-    r"|^\s*(?:chapter|section|\d+(?:\.\d+)*)\b.{3,80}\s\d{1,3}\s*$",  # '1.2 Hardware Interface 12'
+    r"(?:\.\s?){3,}\s*\d{1,4}\s*$"
+    r"|^\s*(?:chapter|section|\d+(?:\.\d+)*)\b.{3,80}\s\d{1,3}\s*$",
     re.IGNORECASE,
 )
 
 
-def _is_toc(doc):
-    """True for table-of-contents / list-of-figures chunks: they repeat headings but explain nothing."""
+def _is_toc(doc: Document) -> bool:
+    """True for table-of-contents chunks so real policy clauses rank above them."""
     lines = [ln for ln in doc.page_content.splitlines() if ln.strip()]
     if len(lines) < 4:
         return False
     return sum(bool(_TOC_LINE.search(ln)) for ln in lines) / len(lines) >= 0.5
 
 
-def _transient(msg):
+def _transient(msg: str) -> bool:
     return any(t in msg for t in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE"))
 
 
 class _Throttle:
-    """Keeps embedding calls under the per-minute token limit (shared by all chats)."""
+    """Keeps Gemini embedding calls under the per-minute token limit."""
 
-    def __init__(self, per_min):
+    def __init__(self, per_min: int):
         self.per_min = per_min
-        self.events = []  # (time, tokens)
+        self.events = []
 
-    def wait(self, tokens, on_wait=None):
+    def wait(self, tokens: int, on_wait=None):
         while True:
             now = time.time()
             self.events = [(t, k) for t, k in self.events if now - t < 60]
@@ -232,7 +287,7 @@ _THROTTLE = _Throttle(EMBED_TOKENS_PER_MIN)
 
 
 # ----------------------------------------------------------------------------
-# Searcher: retrieval modes on top of one vector index
+# Searcher: retrieval modes on top of ONE policy's vector index
 # ----------------------------------------------------------------------------
 class Searcher:
     def __init__(self, vector, embeddings):
@@ -246,18 +301,18 @@ class Searcher:
         self._qcache = {}
         self._reranker = None
 
-    def embed(self, query):
+    def embed(self, query: str):
         if query not in self._qcache:
             self._qcache[query] = self.embeddings.embed_query(query)
         return self._qcache[query]
 
-    def _bm25_top(self, query, n):
+    def _bm25_top(self, query: str, n: int):
         scores = self.bm25.get_scores(_tokens(query))
         order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
         return [self.docs[i] for i in order[:n] if scores[i] > 0]
 
-    def _hybrid(self, query, k, pool=20):
-        """Reciprocal rank fusion of vector and BM25 rankings."""
+    def _hybrid(self, query: str, k: int, pool: int = 20):
+        """Reciprocal Rank Fusion (RRF) of dense vector and BM25 keyword rankings."""
         vec = self.vector.similarity_search_by_vector(
             self.embed(query), k=min(pool, len(self.docs))
         )
@@ -265,14 +320,15 @@ class Searcher:
         fused, by_key = {}, {}
         for ranking in (vec, kw):
             for rank, d in enumerate(ranking, 1):
-                fused[_key(d)] = fused.get(_key(d), 0.0) + 1.0 / (60 + rank)
-                by_key[_key(d)] = d
+                dk = _key(d)
+                fused[dk] = fused.get(dk, 0.0) + 1.0 / (60 + rank)
+                by_key[dk] = d
         best = sorted(fused, key=fused.get, reverse=True)
         return self._drop_toc([by_key[x] for x in best], k)
 
     @staticmethod
-    def _drop_toc(docs, k):
-        """Prefer real content over contents-page chunks (kept only if little else is left)."""
+    def _drop_toc(docs, k: int):
+        """Prefer real policy clauses over table-of-contents chunks."""
         kept = [d for d in docs if not _is_toc(d)]
         return (kept if len(kept) >= min(k, 3) else docs)[:k]
 
@@ -285,16 +341,12 @@ class Searcher:
             self._reranker = CrossEncoder(RERANK_MODEL)
         return self._reranker
 
-    def rerank_scores(self, query, docs):
+    def rerank_scores(self, query: str, docs):
         model = self._load_reranker()
         return list(model.predict([(query, d.page_content) for d in docs]))
 
-    def expand(self, docs, top_n=EXPAND_TOP_N, max_chars=0):
-        """Add the chunk before/after each top hit (same file only), in reading order.
-
-        With max_chars > 0 the context is capped: best hits are kept first, neighbours
-        only while they fit (Groq's free tier allows few tokens per request).
-        """
+    def expand(self, docs, top_n: int = EXPAND_TOP_N, max_chars: int = 0):
+        """Include chunks before/after top hits (same file only) in reading order."""
         order = [self._pos[_key(d)] for d in docs if _key(d) in self._pos]
         neighbours = []
         for d in docs[:top_n]:
@@ -315,7 +367,7 @@ class Searcher:
             used += size
         return [self.docs[i] for i in sorted(chosen)]
 
-    def search(self, query, mode=DEFAULT_MODE, k=TOP_K):
+    def search(self, query: str, mode: str = DEFAULT_MODE, k: int = TOP_K):
         k = min(k, len(self.docs))
         if mode == "sim":
             docs = self.vector.similarity_search_by_vector(
@@ -337,20 +389,24 @@ class Searcher:
         raise ValueError(f"Unknown mode {mode!r}; choose from {MODES}")
 
 
-def rerank_available():
-    try:
-        import sentence_transformers  # noqa: F401
-        return True
-    except ImportError:
-        return False
+def rerank_available() -> bool:
+    """Fast check without importing PyTorch/Transformers during /health requests."""
+    return importlib.util.find_spec("sentence_transformers") is not None
 
 
 # ----------------------------------------------------------------------------
-# KnowledgeBase: the documents of ONE chat
+# KnowledgeBase: isolated FAISS vector index for ONE insurance policy
 # ----------------------------------------------------------------------------
 class KnowledgeBase:
-    def __init__(self, path, embeddings=None, chunk_size=CHUNK_SIZE, overlap=CHUNK_OVERLAP,
-                 embed_id=None, rate_limited=None):
+    def __init__(
+        self,
+        path,
+        embeddings=None,
+        chunk_size: int = CHUNK_SIZE,
+        overlap: int = CHUNK_OVERLAP,
+        embed_id: str | None = None,
+        rate_limited: bool | None = None,
+    ):
         self.path = Path(path)
         self.embeddings = embeddings or get_embeddings()
         self.embed_id = embed_id or EMBED_ID
@@ -359,13 +415,13 @@ class KnowledgeBase:
             chunk_size=chunk_size, chunk_overlap=overlap
         )
         self.vector = None
-        self.stale = False  # True: index was built with a different embedding model
+        self.stale = False  # True if saved index used a different embedding model
         self._searcher = None
         if (self.path / "index.faiss").exists():
             if self._saved_embed_id() != self.embed_id:
                 self.stale = True
             else:
-                # Indexes are only loaded from local directories written by this app.
+                # Only load indexes created locally by this application.
                 self.vector = FAISS.load_local(
                     str(self.path), self.embeddings, allow_dangerous_deserialization=True
                 )
@@ -374,13 +430,12 @@ class KnowledgeBase:
         meta = self.path / "embed.json"
         if meta.exists():
             try:
-                return json.loads(meta.read_text()).get("id")
+                return json.loads(meta.read_text(encoding="utf-8")).get("id")
             except json.JSONDecodeError:
                 return None
-        return f"gemini:{EMBED_MODEL}"  # indexes made before this setting existed
+        return None
 
-    # -- info ---------------------------------------------------------------
-    def files(self):
+    def files(self) -> list[str]:
         seen = []
         if self.vector is not None:
             for d in self.vector.docstore._dict.values():
@@ -388,7 +443,7 @@ class KnowledgeBase:
                     seen.append(src(d))
         return seen
 
-    def chunk_count(self, name=None):
+    def chunk_count(self, name: str | None = None) -> int:
         if self.vector is None:
             return 0
         return sum(
@@ -403,9 +458,8 @@ class KnowledgeBase:
             self._searcher = Searcher(self.vector, self.embeddings)
         return self._searcher
 
-    # -- changing the index ---------------------------------------------------
     def _add_batch(self, batch, on_wait=None):
-        tokens = int(sum(len(d.page_content) for d in batch) / 3)  # cautious estimate
+        tokens = int(sum(len(d.page_content) for d in batch) / 3)
         for attempt in range(8):
             if self.rate_limited:
                 _THROTTLE.wait(tokens, on_wait)
@@ -432,14 +486,21 @@ class KnowledgeBase:
             return
         self.path.mkdir(parents=True, exist_ok=True)
         self.vector.save_local(str(self.path))
-        (self.path / "embed.json").write_text(json.dumps({"id": self.embed_id}))
+        (self.path / "embed.json").write_text(json.dumps({"id": self.embed_id}), encoding="utf-8")
 
-    def add_file(self, path, progress=None, on_wait=None):
-        """Index a file. Returns the number of chunks. Never leaves a half-indexed file."""
-        chunks = self.splitter.split_documents(load_file(path))
+    def add_file(self, path, policy_name: str | None = None, progress=None, on_wait=None) -> int:
+        """Validate, chunk, embed, and save one PDF. Rolls back on failure."""
+        pages = load_pdf(path, policy_name=policy_name)
+        chunks = self.splitter.split_documents(pages)
+        # Attach explicit clause numbers to chunk metadata ONLY when found in chunk text
+        for ch in chunks:
+            clauses = extract_clause_numbers(ch.page_content)
+            if clauses:
+                ch.metadata["clauses"] = clauses
+
         name = src(chunks[0])
         if name in self.files():
-            raise ValueError(f"'{name}' is already attached to this chat.")
+            raise ValueError(f"'{name}' is already indexed in this policy store.")
         try:
             for i in range(0, len(chunks), EMBED_BATCH):
                 self._add_batch(chunks[i:i + EMBED_BATCH], on_wait)
@@ -451,59 +512,48 @@ class KnowledgeBase:
         self._save()
         return len(chunks)
 
-    def _remove(self, name):
+    def _remove(self, name: str):
         if self.vector is None:
             return
         ids = [i for i, d in self.vector.docstore._dict.items() if src(d) == name]
         if ids:
             self.vector.delete(ids)
 
-    def remove_file(self, name):
+    def remove_file(self, name: str):
         self._remove(name)
         self._save()
 
     def reset(self):
-        """Delete the saved index (the attached files themselves are not touched)."""
+        """Delete saved index files."""
         for f in ("index.faiss", "index.pkl", "embed.json"):
             (self.path / f).unlink(missing_ok=True)
         self.vector, self._searcher, self.stale = None, None, False
 
-    def rebuild(self, files_dir, progress=None, on_wait=None):
-        """Re-index every file in files_dir (used after switching embedding model)."""
-        self.reset()
-        results = []
-        for f in sorted(Path(files_dir).glob("*")):
-            try:
-                results.append((f.name, self.add_file(f, progress, on_wait)))
-            except Exception as e:  # noqa: BLE001
-                results.append((f.name, f"error: {e}"))
-        return results
-
 
 # ----------------------------------------------------------------------------
-# LLM
+# LLM layer (fallback, rate-limit wait, secret redaction, 413 shrinking)
 # ----------------------------------------------------------------------------
 _llms = {}
 
 
-def get_llm(name):
+def get_llm(name: str):
     if name not in _llms:
         if LLM_PROVIDER == "groq":
             from langchain_groq import ChatGroq
 
             _llms[name] = ChatGroq(
-                model=name, temperature=0.2,
+                model=name,
+                temperature=0.0,  # deterministic answers help prevent guessing on policy terms
                 max_tokens=int(os.environ.get("GROQ_MAX_TOKENS", 3000)),
             )
         else:
             from langchain_google_genai import ChatGoogleGenerativeAI
 
-            _llms[name] = ChatGoogleGenerativeAI(model=name)
+            _llms[name] = ChatGoogleGenerativeAI(model=name, temperature=0.0)
     return _llms[name]
 
 
-def _extract_text(content):
-    """Normalize a message or stream chunk content (string or list of blocks) to text."""
+def _extract_text(content) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
@@ -520,8 +570,8 @@ def _extract_text(content):
     return ""
 
 
-def get_text(response):
-    """Plain text of a reply; strips <think>...</think> reasoning that some models include."""
+def get_text(response) -> str:
+    """Return plain text of a reply with <think>...</think> reasoning stripped."""
     c = _extract_text(response.content)
     return re.sub(r"<think>.*?(?:</think>|$)", "", c, flags=re.DOTALL).strip()
 
@@ -537,14 +587,14 @@ class _ThinkFilter:
         self.buf = ""
 
     @staticmethod
-    def _prefix_len(text, tag):
+    def _prefix_len(text: str, tag: str) -> int:
         max_len = min(len(text), len(tag) - 1)
         for n in range(max_len, 0, -1):
             if text.endswith(tag[:n]):
                 return n
         return 0
 
-    def feed(self, piece):
+    def feed(self, piece: str) -> str:
         self.buf += piece
         out = []
         while self.buf:
@@ -572,7 +622,7 @@ class _ThinkFilter:
             break
         return "".join(out)
 
-    def flush(self):
+    def flush(self) -> str:
         if self.in_think:
             self.buf = ""
             return ""
@@ -580,8 +630,7 @@ class _ThinkFilter:
         return rem
 
 
-def _retry_seconds(msg):
-    """'Please try again in 6.34s' / '1m2.5s' / '250ms' -> seconds (None if absent)."""
+def _retry_seconds(msg: str):
     m = re.search(r"(?:try again|retry) in ([\d.]+)ms", msg)
     if m:
         return float(m.group(1)) / 1000
@@ -592,46 +641,41 @@ def _retry_seconds(msg):
     return None
 
 
-_dead_models = set()  # models that do not exist / are not allowed for this key
-
+_dead_models = set()
 
 _SECRET_PATTERNS = re.compile(
     r"(?:gsk_[A-Za-z0-9]+|AIza[0-9A-Za-z_-]+|sk-[A-Za-z0-9_-]+|Bearer\s+\S+)"
 )
 
 
-def _redact_secrets(msg):
+def _redact_secrets(msg: str) -> str:
     return _SECRET_PATTERNS.sub("[REDACTED]", msg)
 
 
-def _short_error(msg):
-    """First 160 characters (redacted) plus the token numbers Groq reports (limit and requested)."""
+def _short_error(msg: str) -> str:
     clean = _redact_secrets(msg)
     nums = re.search(r"Limit (\d+), Requested (\d+)", clean)
     extra = f" [limit {nums.group(1)} tokens, requested {nums.group(2)}]" if nums else ""
     return clean[:160] + extra
 
 
-def _handle_llm_error(name, msg, attempt, retries):
-    """Return True if the same model should be retried after sleeping, False to move on."""
+def _handle_llm_error(name: str, msg: str, attempt: int, retries: int) -> bool:
     if "model_not_found" in msg or "does not exist" in msg or "decommissioned" in msg:
         _dead_models.add(name)
         logger.warning("Marking unavailable model as dead: %s", name)
         return False
     delay = _retry_seconds(msg) if ("429" in msg or "RATE" in msg.upper()) else None
     if delay is not None and delay <= 40 and attempt < retries - 1:
-        logger.info("Rate limited on %s; waiting %.1fs", name, delay + 1)
-        time.sleep(delay + 1)  # per-minute limit: just wait a moment
+        time.sleep(delay + 1)
         return True
     if "503" in msg and attempt < retries - 1:
-        logger.info("Transient 503 on %s; backing off", name)
         time.sleep(2 ** (attempt + 1))
         return True
     return False
 
 
-def call_llm(prompt, retries=3, max_tokens=None):
-    """Try each model in LLM_MODELS. Wait out short rate limits, skip to the next model otherwise."""
+def call_llm(prompt: str, retries: int = 3, max_tokens: int | None = None) -> str:
+    """Call each configured model in order until one returns a non-empty answer."""
     errors = []
     for name in LLM_MODELS:
         if name in _dead_models:
@@ -654,8 +698,8 @@ def call_llm(prompt, retries=3, max_tokens=None):
     return "All models failed:\n" + "\n".join(errors)
 
 
-def stream_llm(prompt, retries=3, max_tokens=None):
-    """Stream text pieces from the first working model, stripping <think> tags on the fly."""
+def stream_llm(prompt: str, retries: int = 3, max_tokens: int | None = None):
+    """Stream text pieces from the first working model, stripping <think> tags."""
     errors = []
     for name in LLM_MODELS:
         if name in _dead_models:
@@ -708,66 +752,89 @@ def stream_llm(prompt, retries=3, max_tokens=None):
 
 
 # ----------------------------------------------------------------------------
-# Prompts and tasks
+# Prompts, retrieval, Q&A, and comparison
 # ----------------------------------------------------------------------------
-def format_context(docs):
-    return "\n\n".join(f"[{src(d)} {loc(d)}]\n{d.page_content}" for d in docs)
+def format_context(docs, policy_name: str | None = None) -> str:
+    """Format retrieved policy excerpts with policy name, page number, and optional clause."""
+    blocks = []
+    for d in docs:
+        name = policy_name or d.metadata.get("policy_name") or src(d)
+        clauses = extract_clause_numbers(d.page_content)
+        clause_tag = f", {', '.join(clauses)}" if clauses else ""
+        blocks.append(f"[{name} {loc(d)}{clause_tag}]\n{d.page_content}")
+    return "\n\n".join(blocks)
 
 
-def _history_text(history, turns=2):
-    msgs = [m for m in (history or []) if m.get("kind", "text") == "text"][-turns * 2:]
+def _history_text(history, turns: int = 2) -> str:
+    msgs = [m for m in (history or []) if m.get("role") in ("user", "assistant")][-turns * 2:]
     return "\n".join(f"{m['role'].title()}: {m['content'][:600]}" for m in msgs)
 
 
 _FOLLOWUP = re.compile(
-    r"\b(it|its|that|this|they|them|their|those|these|he|she|there|more|also|again|else|"
+    r"\b(it|its|that|this|they|them|their|those|these|more|also|again|else|"
     r"same|above|previous|former|latter)\b|^\s*(and|but|so|then|why|how about|what about)\b",
     re.IGNORECASE,
 )
 
 
-def _retrieval_query(query, history):
-    """A short question that points back ('and where?', 'explain it more') borrows the
-    previous question. A short but self-contained one ('speaker diarization') does not,
-    otherwise the old topic pollutes the search."""
+def _retrieval_query(query: str, history) -> str:
     if history and len(query.split()) < 8 and _FOLLOWUP.search(query):
-        prev = [m["content"] for m in history if m["role"] == "user"]
+        prev = [m["content"] for m in history if m.get("role") == "user"]
         if prev:
             return f"{prev[-1]} {query}"
     return query
 
 
-def ask_prompt(query, docs, history=None, retry=False):
+def ask_prompt(query: str, docs, policy_name: str | None = None, history=None, retry: bool = False) -> str:
+    """Build a strict, citation-requiring prompt for a single insurance policy."""
     convo = _history_text(history)
+    label = policy_name or (src(docs[0]) if docs else "this policy")
     return (
-        "Answer using only the context below and no outside knowledge. "
-        "Cite sources like [file p.N] or [file slide N]. "
-        "Write formulas in plain text and do not copy stray repeated symbols. "
-        "Cover every relevant step or point in the context, not just the first few. "
-        "If the context covers the question only in part, answer what it does say and "
-        "state what is missing. A table of contents or list of figures is not an answer. "
-        "Reply exactly 'Not found in your documents.' only when the context contains "
-        "nothing relevant to the question."
-        + (" This is a second attempt with a wider context: read all of it carefully before "
-           "giving up." if retry else "")
-        + "\n\n"
+        f"You are an insurance policy assistant analyzing ONLY '{label}'.\n"
+        "Answer using ONLY the policy excerpts below and NO outside knowledge. NEVER guess.\n"
+        "Rules:\n"
+        f"1. Cite every factual claim as [{label} p.N]. Include a clause number ONLY if it appears verbatim in the excerpt.\n"
+        "2. State exact limits, durations, waiting periods, exclusions, and claim conditions from the text.\n"
+        f"3. If the excerpts do not answer the question, reply EXACTLY: {NOT_FOUND_TEXT}\n"
+        "4. If the excerpts only partially answer the question, report what is stated and clearly note what is not found.\n"
+        "5. A table of contents is not an answer.\n"
+        + (
+            "6. This is a second attempt with wider context: read all excerpts carefully before answering.\n"
+            if retry
+            else ""
+        )
+        + "\n"
         + (f"Conversation so far:\n{convo}\n\n" if convo else "")
-        + f"Context:\n{format_context(docs)}\n\nQuestion: {query}"
+        + f"Policy excerpts:\n{format_context(docs, policy_name=label)}\n\nQuestion: {query}"
     )
 
 
-def is_not_found(text):
-    return bool(re.match(r"\s*not found in your documents\.?\s*$", text, re.IGNORECASE))
+def compare_topic_prompt(topic: str, policy_name: str, docs) -> str:
+    """Prompt that extracts what ONE policy states about a comparison topic."""
+    return (
+        f"Summarize what the insurance policy '{policy_name}' states about: {topic}\n"
+        "Use ONLY the policy excerpts below. NEVER guess or add outside knowledge.\n"
+        "Use concise bullet points covering limits, waiting periods, exclusions, or conditions stated.\n"
+        f"Cite each point as [{policy_name} p.N] (include a clause number ONLY if written in the excerpt).\n"
+        f"If the excerpts do not address '{topic}', reply EXACTLY: {NOT_FOUND_TEXT}\n\n"
+        f"Policy excerpts:\n{format_context(docs, policy_name=policy_name)}"
+    )
 
 
-def retrieve(kb, query, mode=DEFAULT_MODE, history=None, k=TOP_K, expand=True, max_chars=None):
+def is_not_found(text: str) -> bool:
+    """True when the model explicitly replied that the answer is not in this policy."""
+    return bool(re.match(r"^\s*not found in this policy\.?\s*$", text or "", re.IGNORECASE))
+
+
+def retrieve(kb: KnowledgeBase, query: str, mode: str = DEFAULT_MODE, history=None,
+             k: int = TOP_K, expand: bool = True, max_chars: int | None = None):
     searcher = kb.searcher
     if searcher is None:
         return []
     q = _retrieval_query(query, history)
     try:
         docs = searcher.search(q, mode=mode, k=k)
-    except RuntimeError:  # rerank without sentence-transformers: fall back quietly
+    except RuntimeError:
         docs = searcher.search(q, mode="hybrid", k=k)
     cap = MAX_CONTEXT_CHARS if max_chars is None else max_chars
     if EXPAND_NEIGHBORS and expand:
@@ -775,8 +842,7 @@ def retrieve(kb, query, mode=DEFAULT_MODE, history=None, k=TOP_K, expand=True, m
     return searcher.expand(docs, top_n=0, max_chars=cap) if cap else docs
 
 
-def too_large(text):
-    """True when the provider rejected the request for size (HTTP 413 / tokens per minute)."""
+def too_large(text: str) -> bool:
     return text.startswith("All models failed") and (
         "413" in text or "Request too large" in text or "reduce your message size" in text
     )
@@ -791,8 +857,6 @@ _SHRINK_ATTEMPTS = (
 
 
 def _shrinking(run):
-    """run(cap, use_history, max_tokens) -> (text, docs). If every model says 'request too
-    large', retry with a smaller context and a smaller reply cap, then without history."""
     for cap, use_history, mt in _SHRINK_ATTEMPTS:
         text, docs = run(cap, use_history, mt)
         if not too_large(text):
@@ -800,149 +864,112 @@ def _shrinking(run):
     return text, docs
 
 
-def _shrinking_stream(build_fn):
-    """Settle model fallback and 413 shrinking before returning (generator, final_docs)."""
-    for i, (cap, use_history, mt) in enumerate(_SHRINK_ATTEMPTS):
-        prompt, docs = build_fn(cap, use_history)
-        gen = stream_llm(prompt, max_tokens=mt)
-        try:
-            first = next(gen)
-            return itertools.chain((first,), gen), docs
-        except RuntimeError as e:
-            if not too_large(str(e)) or i == len(_SHRINK_ATTEMPTS) - 1:
-                raise
+def answer(kb: KnowledgeBase, query: str, mode: str = DEFAULT_MODE, history=None,
+           policy_name: str | None = None):
+    """Return (answer_text, retrieved_docs) for a single policy."""
+    if kb.searcher is None:
+        return NOT_FOUND_TEXT, []
 
-
-def summarize_prompt(topic, docs):
-    return (
-        f"Write a concise, well-structured summary of: {topic}\n"
-        "Use only the context. Use short headings or bullets and cite sources like "
-        "[file p.N] after each point. If the context does not cover the topic, say "
-        "'Not found in your documents.'\n\n"
-        f"Context:\n{format_context(docs)}"
-    )
-
-
-def answer(kb, query, mode=DEFAULT_MODE, history=None):
     def run(cap, use_history, mt):
         h = history if use_history else None
         docs = retrieve(kb, query, mode, h, max_chars=cap)
-        return call_llm(ask_prompt(query, docs, h), max_tokens=mt), docs
+        return call_llm(ask_prompt(query, docs, policy_name=policy_name, history=h), max_tokens=mt), docs
 
     text, docs = _shrinking(run)
-    if is_not_found(text) and docs:  # second chance with a wider net before giving up
+    if is_not_found(text) and docs:
         wider = retrieve(kb, query, mode, history, k=TOP_K * 2)
         if {_key(d) for d in wider} != {_key(d) for d in docs}:
-            text2 = call_llm(ask_prompt(query, wider, history, retry=True))
+            text2 = call_llm(ask_prompt(query, wider, policy_name=policy_name, history=history, retry=True))
             if not text2.startswith("All models failed"):
                 return text2, wider
     return text, docs
 
 
-def answer_stream(kb, query, mode=DEFAULT_MODE, history=None, retry=False, k=TOP_K):
-    """Retrieve and prime streaming answer; returns (text_generator, final_docs)."""
-    def build(cap, use_history):
-        h = history if use_history else None
-        docs = retrieve(kb, query, mode, h, k=k, max_chars=cap)
-        return ask_prompt(query, docs, h, retry=retry), docs
-
-    return _shrinking_stream(build)
-
-
-def answer_retry_stream(kb, query, prev_docs, mode=DEFAULT_MODE, history=None):
-    """Stream a wider-context second attempt after 'Not found', or return (None, prev_docs)."""
-    if not prev_docs:
-        return None, prev_docs
-    wider = retrieve(kb, query, mode, history, k=TOP_K * 2)
-    if {_key(d) for d in wider} == {_key(d) for d in prev_docs}:
-        return None, prev_docs
-    try:
-        return answer_stream(kb, query, mode=mode, history=history, retry=True, k=TOP_K * 2)
-    except RuntimeError:
-        return None, prev_docs
+def _build_answer_result(policy_name: str, text: str, docs) -> dict:
+    failed = text.startswith("All models failed")
+    not_found = (not failed) and is_not_found(text)
+    if failed or not_found:
+        sources = []
+    else:
+        sources = to_sources(cited_sources(text, docs, policy_name=policy_name), policy_name=policy_name)
+    return {
+        "policy_name": policy_name,
+        "answer": text,
+        "not_found": not_found,
+        "failed": failed,
+        "sources": sources,
+    }
 
 
-def summarize(kb, topic, mode=DEFAULT_MODE):
-    topic = topic.strip() or "main topics and key points"
-
-    def run(cap, use_history, mt):
-        docs = retrieve(kb, topic, mode, k=10, max_chars=cap)
-        return call_llm(summarize_prompt(topic, docs), max_tokens=mt), docs
-
-    return _shrinking(run)
+def answer_policy(kb: KnowledgeBase, policy_name: str, query: str,
+                  mode: str = DEFAULT_MODE, history=None) -> dict:
+    """Answer a question against ONE policy index and return structured citations."""
+    text, docs = answer(kb, query, mode=mode, history=history, policy_name=policy_name)
+    return _build_answer_result(policy_name, text, docs)
 
 
-def summarize_stream(kb, topic, mode=DEFAULT_MODE):
-    """Retrieve and prime streaming summary; returns (text_generator, final_docs)."""
-    topic = topic.strip() or "main topics and key points"
+def compare_policies(kb_a: KnowledgeBase, name_a: str, kb_b: KnowledgeBase, name_b: str,
+                     topic: str, mode: str = DEFAULT_MODE) -> dict:
+    """Compare two policies on a topic using completely separate index lookups."""
+    def query_one(kb: KnowledgeBase, name: str) -> dict:
+        if kb.searcher is None:
+            return _build_answer_result(name, NOT_FOUND_TEXT, [])
 
-    def build(cap, use_history):
-        docs = retrieve(kb, topic, mode, k=10, max_chars=cap)
-        return summarize_prompt(topic, docs), docs
+        def run(cap, _use_history, mt):
+            docs = retrieve(kb, topic, mode=mode, k=8, max_chars=cap)
+            return call_llm(compare_topic_prompt(topic, name, docs), max_tokens=mt), docs
 
-    return _shrinking_stream(build)
+        text, docs = _shrinking(run)
+        return _build_answer_result(name, text, docs)
+
+    return {
+        "topic": topic,
+        "policy_a": query_one(kb_a, name_a),
+        "policy_b": query_one(kb_b, name_b),
+    }
 
 
-def parse_quiz(text):
-    t = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.M).strip()
-    a, b = t.find("["), t.rfind("]")
-    if a == -1 or b == -1:
-        return None
-    try:
-        data = json.loads(t[a:b + 1])
-    except json.JSONDecodeError:
-        return None
-    out = []
-    for it in data:
-        try:
-            opts = [str(o) for o in it["options"]]
-            ai = int(it["answer_index"])
-            if len(opts) >= 2 and 0 <= ai < len(opts):
-                out.append({
-                    "question": str(it["question"]),
-                    "options": opts,
-                    "answer_index": ai,
-                    "explanation": str(it.get("explanation", "")),
-                })
-        except (KeyError, TypeError, ValueError):
+# ----------------------------------------------------------------------------
+# Citation helpers
+# ----------------------------------------------------------------------------
+def cited_sources(text: str, docs, policy_name: str | None = None):
+    """Return chunks whose page label (p.N) appears in `text` (falls back to all docs).
+
+    Uses a strict digit boundary so citing 'p.10' never falsely matches 'p.1'.
+    """
+    low = (text or "").lower()
+    exact_hits = []
+    page_hits = []
+
+    for d in docs:
+        lbl = loc(d).lower()
+        page_match = bool(re.search(rf"(?<![\w.]){re.escape(lbl)}(?!\d)", low))
+        if not page_match:
             continue
-    return out or None
+        page_hits.append(d)
+        name = (policy_name or d.metadata.get("policy_name") or "").lower()
+        if src(d).lower() in low or (name and name in low):
+            exact_hits.append(d)
+
+    return exact_hits or page_hits or list(docs)
 
 
-def make_quiz(kb, topic, mode=DEFAULT_MODE, n=5):
-    """Return (quiz_items_or_None, raw_text, docs)."""
-    topic = topic.strip() or "main topics and key points"
+def to_sources(docs, policy_name: str | None = None) -> list[dict]:
+    """Convert Documents to clean JSON-ready citation dictionaries.
 
-    def run(cap, use_history, mt):
-        docs = retrieve(kb, topic, mode, k=8, max_chars=cap)
-        prompt = (
-            f"Create {n} multiple-choice questions to test understanding of: {topic}\n"
-            "Use only the context. Each question needs 4 options with exactly one correct. "
-            "Reply with ONLY a JSON array, no other text. Each item: "
-            '{"question": str, "options": [str, str, str, str], "answer_index": 0-3, '
-            '"explanation": "one sentence with a citation like [file p.N]"}. '
-            "If the context does not cover the topic, reply with [].\n\n"
-            f"Context:\n{format_context(docs)}"
-        )
-        return call_llm(prompt, max_tokens=mt), docs
-
-    raw, docs = _shrinking(run)
-    return parse_quiz(raw), raw, docs
-
-
-# ----------------------------------------------------------------------------
-# Helpers for the UI
-# ----------------------------------------------------------------------------
-def cited_sources(text, docs):
-    """Chunks whose file + page label appear in the answer (falls back to all)."""
-    low = text.lower()
-    hit = [
-        d for d in docs
-        if src(d).lower() in low
-        and re.search(rf"(?<![\w.]){re.escape(loc(d).lower())}(?!\d)", low)
-    ]
-    return hit or docs
-
-
-def to_sources(docs):
-    return [{"file": src(d), "loc": loc(d), "text": d.page_content} for d in docs]
+    `clause` is included (non-None) ONLY when an explicit clause number exists
+    verbatim in the chunk text.
+    """
+    out = []
+    for d in docs:
+        clauses = extract_clause_numbers(d.page_content)
+        out.append({
+            "policy_name": policy_name or d.metadata.get("policy_name") or src(d),
+            "file": src(d),
+            "page": page_number(d),
+            "loc": loc(d),
+            "clause": ", ".join(clauses) if clauses else None,
+            "clauses": clauses,
+            "text": d.page_content,
+        })
+    return out

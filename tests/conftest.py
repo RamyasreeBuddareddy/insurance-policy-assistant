@@ -1,4 +1,4 @@
-"""Shared test doubles (no network, no API keys, no model downloads)."""
+"""Shared offline test doubles (no network, no API keys, no model downloads)."""
 import hashlib
 import math
 import os
@@ -10,12 +10,15 @@ from types import SimpleNamespace
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 import faiss  # noqa: E402, F401
 import pytest  # noqa: E402
+from fpdf import FPDF  # noqa: E402
 from langchain_core.embeddings import Embeddings  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import api  # noqa: E402
+import policies as store  # noqa: E402
 import RAG  # noqa: E402
 
 
@@ -40,53 +43,57 @@ class FakeEmbeddings(Embeddings):
         return self._embed(text)
 
 
-class FakeChunk:
-    def __init__(self, content):
-        self.content = content
-
-
 class FakeLLM:
-    """Scripted fake chat model supporting both .invoke() and .stream()."""
+    """Scripted fake chat model supporting .invoke()."""
 
-    def __init__(self, stream_fn=None, invoke_fn=None):
-        self._stream_fn = stream_fn
+    def __init__(self, invoke_fn):
         self._invoke_fn = invoke_fn
         self.calls = []
 
     def invoke(self, prompt, **kwargs):
-        self.calls.append(("invoke", prompt, kwargs))
-        if self._invoke_fn:
-            res = self._invoke_fn(prompt, **kwargs)
-            return res if hasattr(res, "content") else SimpleNamespace(content=res)
-        text = "".join(
-            c.content if hasattr(c, "content") else str(c)
-            for c in self.stream(prompt, **kwargs)
-        )
-        return SimpleNamespace(content=text)
+        self.calls.append((prompt, kwargs))
+        res = self._invoke_fn(prompt, **kwargs)
+        return res if hasattr(res, "content") else SimpleNamespace(content=res)
 
-    def stream(self, prompt, **kwargs):
-        self.calls.append(("stream", prompt, kwargs))
-        if self._stream_fn:
-            for piece in self._stream_fn(prompt, **kwargs):
-                yield piece if hasattr(piece, "content") else FakeChunk(piece)
-        else:
-            yield FakeChunk("ok")
+
+def make_text_pdf(path: Path, pages: list[str]) -> Path:
+    """Create a minimal genuine text PDF with the given page texts."""
+    pdf = FPDF()
+    pdf.set_font("Helvetica", size=11)
+    for text in pages:
+        pdf.add_page()
+        pdf.multi_cell(0, 6, text)
+    pdf.output(str(path))
+    return path
+
+
+def make_blank_pdf(path: Path) -> Path:
+    """Create a genuine PDF with one blank (no text) page to simulate a scanned PDF."""
+    pdf = FPDF()
+    pdf.add_page()
+    pdf.output(str(path))
+    return path
 
 
 @pytest.fixture(autouse=True)
-def reset_rag_state(monkeypatch):
-    """Ensure LLM cache / dead-model tracking never leaks between tests."""
+def reset_state(monkeypatch, tmp_path):
+    """Isolate RAG caches, policy storage, and embeddings for every test."""
+    data_dir = tmp_path / "policy_data"
+    fake_emb = FakeEmbeddings()
+
     monkeypatch.setattr(RAG, "_dead_models", set())
     monkeypatch.setattr(RAG, "_llms", {})
-    monkeypatch.setattr(RAG, "_embeddings", None)
+    monkeypatch.setattr(RAG, "_embeddings", fake_emb)
+    monkeypatch.setattr(RAG, "EMBED_PROVIDER", "local")
+    monkeypatch.setattr(RAG, "EMBED_ID", "fake:bow")
+    monkeypatch.setattr(RAG, "DEFAULT_MODE", "hybrid")
     monkeypatch.setattr(RAG, "LLM_MODELS", ["m1", "m2"])
     monkeypatch.setattr(RAG, "LLM_PROVIDER", "groq")
     monkeypatch.setattr(RAG, "MAX_CONTEXT_CHARS", 0)
-    try:
-        from streamlit.components.v2.component_manager import BidiComponentManager
+    monkeypatch.setattr(RAG, "get_embeddings", lambda: fake_emb)
 
-        monkeypatch.setattr(
-            BidiComponentManager, "discover_and_register_components", lambda self, *a, **kw: None
-        )
-    except ImportError:
-        pass
+    monkeypatch.setattr(store, "DATA", data_dir)
+    monkeypatch.setattr(store, "POLICIES_FILE", data_dir / "policies.json")
+    api.clear_kb_cache()
+    yield data_dir
+    api.clear_kb_cache()

@@ -1,663 +1,1098 @@
+"""Insurance Policy Assistant - RAG (Streamlit frontend).
+
+Premium dark SaaS dashboard UI calling the existing FastAPI backend (`api.py`)
+for PDF upload, isolated single-policy Q&A, and side-by-side policy comparison.
+Adapted from an earlier PDF question-answering app (Notes Assistant).
+"""
 import html
-import logging
-from pathlib import Path
+import re
 
+import pandas as pd
 import streamlit as st
+from dotenv import load_dotenv
 
-import chats
-import RAG
+import api_client
 
-logger = logging.getLogger(__name__)
+load_dotenv()
 
 st.set_page_config(
-    page_title="Notes Assistant",
-    page_icon=":material/menu_book:",
-    layout="centered",
+    page_title="Insurance Policy Assistant",
+    page_icon=":material/shield:",
+    layout="wide",
     initial_sidebar_state="expanded",
 )
 
-# ----------------------------------------------------------------------------
-# Theme palettes (Dark / Light toggle in sidebar)
-# ----------------------------------------------------------------------------
-THEMES = {
-    "Dark": {
-        "bg": "#09090B",
-        "surface": "#18181B",
-        "sidebar": "#111114",
-        "text": "#FAFAFA",
-        "muted": "#A1A1AA",
-        "border": "#27272A",
-        "accent": "#3B82F6",
-        "accent_text": "#FFFFFF",
-        "input_bg": "#18181B",
-        "code_bg": "#27272A",
-        "hover": "#27272A",
-    },
-    "Light": {
-        "bg": "#FFFFFF",
-        "surface": "#F8FAFC",
-        "sidebar": "#F1F5F9",
-        "text": "#0F172A",
-        "muted": "#475569",
-        "border": "#E2E8F0",
-        "accent": "#2563EB",
-        "accent_text": "#FFFFFF",
-        "input_bg": "#FFFFFF",
-        "code_bg": "#F1F5F9",
-        "hover": "#E2E8F0",
-    },
-}
+ASK_QUICK_TOPICS = [
+    ("Coverage", ":material/verified_user:", "What does this policy say about coverage?"),
+    ("Exclusions", ":material/block:", "What does this policy say about exclusions?"),
+    ("Waiting Periods", ":material/schedule:", "What are the waiting periods in this policy?"),
+    ("Claim Conditions", ":material/receipt_long:", "What are the claim conditions and deadlines?"),
+]
 
+COMPARE_TOPICS = [
+    "Coverage",
+    "Exclusions",
+    "Deductibles",
+    "Co-payment",
+    "Waiting periods",
+    "Claim conditions",
+    "Premium",
+    "Custom",
+]
+RETRIEVAL_MODES = ("rerank", "hybrid", "mmr", "sim")
 
-def theme_css(mode_name):
-    t = THEMES.get(mode_name, THEMES["Dark"])
-    return f"""
+# ----------------------------------------------------------------------------
+# Premium Dark SaaS CSS (charcoal + dark navy + blue/violet accents)
+# ----------------------------------------------------------------------------
+CUSTOM_CSS = """
 <style>
-:root {{
-  --na-bg: {t['bg']};
-  --na-surface: {t['surface']};
-  --na-sidebar: {t['sidebar']};
-  --na-text: {t['text']};
-  --na-muted: {t['muted']};
-  --na-border: {t['border']};
-  --na-accent: {t['accent']};
-  --na-accent-text: {t['accent_text']};
-  --na-input: {t['input_bg']};
-  --na-code: {t['code_bg']};
-  --na-hover: {t['hover']};
-}}
-.stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"], header[data-testid="stHeader"] {{
-  background-color: var(--na-bg) !important;
-  color: var(--na-text) !important;
-}}
-[data-testid="stSidebar"], [data-testid="stSidebar"] > div {{
-  background-color: var(--na-sidebar) !important;
-  color: var(--na-text) !important;
-  border-right: 1px solid var(--na-border) !important;
-}}
-[data-testid="stBottom"], [data-testid="stBottom"] > div, [data-testid="stBottomBlockContainer"] {{
-  background-color: var(--na-bg) !important;
-}}
-[data-testid="stAppDeployButton"], .stAppDeployButton {{ display: none !important; }}
-.stApp p, .stApp li, .stApp span, .stApp label, .stApp h1, .stApp h2, .stApp h3, .stApp h4 {{
-  color: var(--na-text);
-}}
-[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p {{
-  color: var(--na-muted) !important;
-}}
-[data-testid="stChatMessage"] {{
-  background-color: var(--na-surface);
-  border: 1px solid var(--na-border);
-  border-radius: 14px;
-  padding: 0.9rem 1.1rem;
-  margin-bottom: 0.9rem;
-}}
-[data-testid="stChatInput"],
-[data-testid="stChatInput"] > div,
-[data-testid="stChatInput"] [data-baseweb="textarea"],
-[data-testid="stChatInput"] [data-baseweb="base-input"] {{
-  background-color: var(--na-input) !important;
-  color: var(--na-text) !important;
-}}
-[data-testid="stChatInput"] {{
-  border: 1px solid var(--na-border) !important;
-  border-radius: 14px !important;
-}}
-[data-testid="stChatInput"] textarea {{
-  color: var(--na-text) !important;
-}}
-[data-testid="stChatInput"] textarea::placeholder {{
-  color: var(--na-muted) !important;
-}}
-[data-testid="stChatInput"] button,
-header[data-testid="stHeader"] button,
-[data-testid="stSidebarHeader"] button {{
-  color: var(--na-text) !important;
-}}
-.stButton > button,
-.st-key-side_bottom button,
-[data-testid="stPopover"] button {{
-  border-radius: 10px;
-  border: 1px solid var(--na-border);
-  background-color: var(--na-surface);
-  color: var(--na-text);
-}}
-.stButton > button:hover,
-.st-key-side_bottom button:hover,
-[data-testid="stPopover"] button:hover {{
-  background-color: var(--na-hover);
-  border-color: var(--na-accent);
-}}
-[data-testid="stButtonGroup"] button {{
-  background-color: var(--na-surface) !important;
-  border-color: var(--na-border) !important;
-  color: var(--na-text) !important;
-}}
-[data-testid="stButtonGroup"] button[aria-checked="true"],
-[data-testid="stButtonGroup"] button[kind="segmented_controlActive"] {{
-  background-color: var(--na-accent) !important;
-  border-color: var(--na-accent) !important;
-  color: var(--na-accent-text) !important;
-}}
-[data-testid="stButtonGroup"] button[aria-checked="true"] *,
-[data-testid="stButtonGroup"] button[kind="segmented_controlActive"] * {{
-  color: var(--na-accent-text) !important;
-}}
-.stButton > button[kind="primary"] {{
-  background-color: var(--na-accent);
-  border-color: var(--na-accent);
-  color: var(--na-accent-text);
-}}
-.stButton > button[kind="primary"] p, .stButton > button[kind="primary"] span {{
-  color: var(--na-accent-text) !important;
-}}
-.stButton > button[kind="tertiary"] {{
-  border-color: transparent;
-  background-color: transparent;
-}}
-[data-testid="stExpander"], [data-testid="stStatusWidget"], [data-testid="stStatus"] {{
-  background-color: var(--na-surface);
-  border: 1px solid var(--na-border);
-  border-radius: 12px;
-}}
-[data-testid="stMarkdownContainer"] table {{
-  border-collapse: collapse;
-  width: 100%;
-  margin: 0.5rem 0;
-}}
-[data-testid="stMarkdownContainer"] th, [data-testid="stMarkdownContainer"] td {{
-  border: 1px solid var(--na-border);
-  padding: 0.55rem 0.75rem;
-  text-align: left;
-  color: var(--na-text);
-}}
-[data-testid="stMarkdownContainer"] th {{
-  background-color: var(--na-code);
-  font-weight: 600;
-}}
-[data-testid="stMarkdownContainer"] code {{
-  background-color: var(--na-code);
-  color: var(--na-text);
-}}
-[data-baseweb="select"] div,
-[data-baseweb="popover"] > div,
-[data-testid="stPopoverBody"],
-[data-testid="stPopoverBody"] > div {{
-  background-color: var(--na-surface) !important;
-  color: var(--na-text) !important;
-  border-color: var(--na-border) !important;
-}}
-[data-testid="stCheckbox"] label > div:first-child {{
-  border: 1px solid var(--na-border) !important;
-}}
-[data-testid="stPopoverBody"] p,
-[data-testid="stPopoverBody"] label,
-[data-testid="stPopoverBody"] span {{
-  color: var(--na-text);
-}}
+  :root {
+    --ipa-bg: #070B14;
+    --ipa-navy: #0F1629;
+    --ipa-navy-2: #151E35;
+    --ipa-border: #1E2A45;
+    --ipa-border-hover: #3B4E7A;
+    --ipa-text: #F1F5F9;
+    --ipa-muted: #94A3B8;
+    --ipa-indigo: #6366F1;
+    --ipa-violet: #8B5CF6;
+    --ipa-blue: #3B82F6;
+    --ipa-indigo-soft: rgba(99, 102, 241, 0.14);
+    --ipa-blue-soft: rgba(59, 130, 246, 0.14);
+    --ipa-green: #10B981;
+    --ipa-green-soft: rgba(16, 185, 129, 0.14);
+    --ipa-red: #EF4444;
+    --ipa-red-soft: rgba(239, 68, 68, 0.14);
+  }
+
+  /* Keep top overlay header transparent so hero heading is never clipped */
+  [data-testid="stHeader"] {
+    background: transparent !important;
+  }
+  [data-testid="stMainBlockContainer"], .block-container {
+    padding-top: 3.75rem !important;
+    padding-bottom: 2.5rem !important;
+    max-width: 1220px;
+  }
+  [data-testid="stAppDeployButton"], .stAppDeployButton {
+    display: none !important;
+  }
+
+  /* Sidebar subtle gradient backdrop */
+  [data-testid="stSidebar"] {
+    background: linear-gradient(180deg, #0A0F1E 0%, #080C17 100%) !important;
+    border-right: 1px solid var(--ipa-border) !important;
+  }
+
+  /* Sidebar brand block */
+  .ipa-brand {
+    display: flex;
+    align-items: center;
+    gap: 0.72rem;
+    padding: 0.25rem 0 0.45rem 0;
+  }
+  .ipa-brand-icon {
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: linear-gradient(135deg, #6366F1 0%, #8B5CF6 50%, #3B82F6 100%);
+    box-shadow: 0 6px 18px rgba(99, 102, 241, 0.35);
+    flex-shrink: 0;
+  }
+  .ipa-brand-check {
+    width: 14px;
+    height: 8px;
+    border-left: 2.8px solid #FFFFFF;
+    border-bottom: 2.8px solid #FFFFFF;
+    transform: rotate(-45deg);
+    margin-top: -3px;
+  }
+  .ipa-brand-title {
+    font-size: 0.98rem;
+    font-weight: 700;
+    color: #FFFFFF;
+    line-height: 1.2;
+    letter-spacing: -0.015em;
+  }
+  .ipa-brand-sub {
+    font-size: 0.73rem;
+    color: var(--ipa-muted);
+    line-height: 1.3;
+    margin-top: 2px;
+  }
+
+  /* Backend connection status pill */
+  .ipa-status {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.45rem;
+    padding: 0.42rem 0.75rem;
+    border-radius: 10px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    margin: 0.5rem 0 0.85rem 0;
+    border: 1px solid transparent;
+    box-sizing: border-box;
+  }
+  .ipa-status-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  .ipa-status-ok {
+    background: var(--ipa-green-soft);
+    color: #6EE7B7;
+    border-color: rgba(16, 185, 129, 0.30);
+  }
+  .ipa-status-err {
+    background: var(--ipa-red-soft);
+    color: #FCA5A5;
+    border-color: rgba(239, 68, 68, 0.32);
+  }
+  .ipa-status-port {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.68rem;
+    opacity: 0.82;
+  }
+  .ipa-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .ipa-dot-ok {
+    background: var(--ipa-green);
+    box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.25);
+  }
+  .ipa-dot-err {
+    background: var(--ipa-red);
+    box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.25);
+  }
+
+  /* Sidebar section headings */
+  .ipa-side-label {
+    font-size: 0.70rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #7C8DB5;
+    margin: 0.95rem 0 0.4rem 0;
+  }
+
+  /* Sidebar uploader dropzone */
+  [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] {
+    background: var(--ipa-navy-2);
+    border: 1px dashed #33456E;
+    border-radius: 12px;
+    padding: 0.85rem 0.65rem;
+    transition: border-color 0.2s ease, background 0.2s ease;
+  }
+  [data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"]:hover {
+    border-color: var(--ipa-indigo);
+    background: rgba(99, 102, 241, 0.08);
+  }
+
+  /* Primary gradient buttons */
+  .stButton > button[kind="primary"] {
+    background: linear-gradient(135deg, #6366F1 0%, #3B82F6 100%) !important;
+    border: 1px solid rgba(129, 140, 248, 0.45) !important;
+    color: #FFFFFF !important;
+    font-weight: 600 !important;
+    box-shadow: 0 4px 14px rgba(99, 102, 241, 0.26);
+    transition: transform 0.15s ease, box-shadow 0.2s ease, opacity 0.15s ease;
+  }
+  .stButton > button[kind="primary"]:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: 0 6px 20px rgba(99, 102, 241, 0.40);
+  }
+  .stButton > button[kind="secondary"] {
+    background: var(--ipa-navy) !important;
+    border: 1px solid var(--ipa-border) !important;
+    transition: border-color 0.15s ease, background 0.15s ease, transform 0.15s ease;
+  }
+  .stButton > button[kind="secondary"]:hover:not(:disabled) {
+    border-color: var(--ipa-indigo) !important;
+    background: var(--ipa-indigo-soft) !important;
+    transform: translateY(-1px);
+  }
+
+  /* Sidebar indexed policy cards */
+  .ipa-policy-card {
+    background: linear-gradient(135deg, #121A30 0%, #0F1629 100%);
+    border: 1px solid var(--ipa-border);
+    border-radius: 11px;
+    padding: 0.65rem 0.78rem;
+    margin-bottom: 0.35rem;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.22);
+    transition: border-color 0.18s ease, transform 0.18s ease;
+  }
+  .ipa-policy-card:hover {
+    border-color: var(--ipa-border-hover);
+    transform: translateY(-1px);
+  }
+  .ipa-policy-name {
+    font-size: 0.86rem;
+    font-weight: 600;
+    color: #FFFFFF;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .ipa-policy-file {
+    font-size: 0.71rem;
+    color: var(--ipa-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 2px;
+  }
+  .ipa-policy-meta {
+    display: flex;
+    gap: 0.38rem;
+    flex-wrap: wrap;
+    margin-top: 0.4rem;
+  }
+  .ipa-chip {
+    display: inline-block;
+    font-size: 0.69rem;
+    font-weight: 500;
+    color: #CBD5E1;
+    background: rgba(148, 163, 184, 0.11);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 6px;
+    padding: 0.12rem 0.44rem;
+  }
+  .ipa-chip-accent {
+    color: #C7D2FE;
+    background: var(--ipa-indigo-soft);
+    border-color: rgba(99, 102, 241, 0.32);
+  }
+  .ipa-chip-blue {
+    color: #BFDBFE;
+    background: var(--ipa-blue-soft);
+    border-color: rgba(59, 130, 246, 0.32);
+  }
+
+  /* Hero dashboard card */
+  .ipa-hero {
+    background:
+      radial-gradient(circle at 92% 18%, rgba(99, 102, 241, 0.24), transparent 46%),
+      radial-gradient(circle at 75% 90%, rgba(59, 130, 246, 0.14), transparent 44%),
+      linear-gradient(135deg, #0F1629 0%, #0B1222 100%);
+    border: 1px solid var(--ipa-border-hover);
+    border-radius: 16px;
+    padding: 1.45rem 1.65rem;
+    margin: 0.2rem 0 0.95rem 0;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.32);
+  }
+  .ipa-hero-kicker {
+    display: inline-block;
+    font-size: 0.70rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #A5B4FC;
+    background: rgba(99, 102, 241, 0.16);
+    border: 1px solid rgba(129, 140, 248, 0.28);
+    border-radius: 999px;
+    padding: 0.18rem 0.65rem;
+    margin-bottom: 0.55rem;
+  }
+  .ipa-hero h1 {
+    margin: 0;
+    font-size: 1.85rem;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    background: linear-gradient(90deg, #FFFFFF 0%, #CBD5E1 65%, #A5B4FC 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+    line-height: 1.2;
+  }
+  .ipa-hero p {
+    margin: 0.38rem 0 0 0;
+    font-size: 0.96rem;
+    color: var(--ipa-muted);
+    max-width: 720px;
+  }
+
+  /* Dashboard KPI metric cards */
+  [data-testid="stMetric"] {
+    background: linear-gradient(145deg, #111930 0%, #0D1426 100%);
+    border: 1px solid var(--ipa-border);
+    border-radius: 13px;
+    padding: 0.9rem 1.05rem;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.24);
+    transition: border-color 0.2s ease, transform 0.2s ease;
+  }
+  [data-testid="stMetric"]:hover {
+    border-color: var(--ipa-border-hover);
+    transform: translateY(-2px);
+  }
+  [data-testid="stMetricLabel"] {
+    color: #8EA0C2 !important;
+    font-size: 0.78rem !important;
+    font-weight: 600 !important;
+  }
+  [data-testid="stMetricValue"] {
+    color: #FFFFFF !important;
+    font-size: 1.55rem !important;
+    font-weight: 700 !important;
+  }
+
+  /* Tabs polish */
+  [data-testid="stTabs"] [role="tablist"] {
+    gap: 0.5rem;
+    border-bottom: 1px solid var(--ipa-border);
+    margin-bottom: 0.35rem;
+  }
+  [data-testid="stTabs"] button[role="tab"] {
+    padding: 0.6rem 1rem;
+    font-weight: 600;
+    font-size: 0.91rem;
+    color: var(--ipa-muted);
+    border-radius: 8px 8px 0 0;
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+  [data-testid="stTabs"] button[role="tab"]:hover {
+    color: #FFFFFF;
+    background: rgba(99, 102, 241, 0.08);
+  }
+  [data-testid="stTabs"] button[role="tab"][aria-selected="true"] {
+    color: #FFFFFF;
+  }
+
+  /* Chat message bubbles */
+  [data-testid="stChatMessage"] {
+    background: var(--ipa-navy);
+    border: 1px solid var(--ipa-border);
+    border-radius: 14px;
+    padding: 1rem 1.2rem;
+    margin-bottom: 0.8rem;
+    line-height: 1.62;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+  }
+  [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.18) 0%, rgba(59, 130, 246, 0.11) 100%);
+    border-color: rgba(99, 102, 241, 0.35);
+  }
+
+  /* Chat input area */
+  [data-testid="stChatInput"] {
+    border-radius: 14px !important;
+    border: 1px solid var(--ipa-border-hover) !important;
+    background: var(--ipa-navy) !important;
+    box-shadow: 0 6px 22px rgba(0, 0, 0, 0.28);
+  }
+  [data-testid="stChatInput"]:focus-within {
+    border-color: var(--ipa-indigo) !important;
+    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.22), 0 6px 22px rgba(0, 0, 0, 0.28);
+  }
+
+  /* Styled fintech table for coverage summaries */
+  .ipa-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--ipa-border-hover);
+    border-radius: 12px;
+    background: #0B1221;
+    margin: 0.7rem 0 0.9rem 0;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.20);
+  }
+  .ipa-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+    line-height: 1.58;
+    min-width: 480px;
+  }
+  .ipa-table thead th {
+    background: #141E36;
+    color: #E2E8F0;
+    font-weight: 700;
+    font-size: 0.75rem;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    text-align: left;
+    padding: 0.76rem 1rem;
+    border-bottom: 1px solid var(--ipa-border-hover);
+    white-space: nowrap;
+  }
+  .ipa-table tbody td {
+    padding: 0.78rem 1rem;
+    border-bottom: 1px solid rgba(30, 42, 69, 0.85);
+    color: #E5E7EB;
+    vertical-align: top;
+    word-break: break-word;
+  }
+  .ipa-table tbody tr:last-child td {
+    border-bottom: none;
+  }
+  .ipa-table tbody tr {
+    transition: background 0.14s ease;
+  }
+  .ipa-table tbody tr:hover td {
+    background: rgba(99, 102, 241, 0.07);
+  }
+  .ipa-table tbody td:first-child {
+    font-weight: 600;
+    color: #F8FAFC;
+    min-width: 150px;
+    width: 22%;
+  }
+  .ipa-table tbody td:last-child {
+    min-width: 135px;
+  }
+  .ipa-val-hl {
+    color: #C7D2FE;
+    font-weight: 600;
+    background: rgba(99, 102, 241, 0.18);
+    border: 1px solid rgba(129, 140, 248, 0.25);
+    border-radius: 6px;
+    padding: 0.05rem 0.36rem;
+    white-space: nowrap;
+  }
+  .ipa-cite-tag {
+    display: inline-block;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.73rem;
+    color: #93C5FD;
+    background: rgba(59, 130, 246, 0.13);
+    border: 1px solid rgba(59, 130, 246, 0.28);
+    border-radius: 6px;
+    padding: 0.06rem 0.38rem;
+    margin: 0.1rem 0;
+  }
+
+  /* Empty state card */
+  .ipa-empty {
+    background: linear-gradient(145deg, #0F1629 0%, #0C1222 100%);
+    border: 1px dashed var(--ipa-border-hover);
+    border-radius: 14px;
+    padding: 1.75rem 1.35rem;
+    text-align: center;
+    margin: 0.75rem 0 1rem 0;
+  }
+  .ipa-empty-title {
+    font-size: 1.02rem;
+    font-weight: 600;
+    color: #FFFFFF;
+    margin-bottom: 0.28rem;
+  }
+  .ipa-empty-sub {
+    font-size: 0.87rem;
+    color: var(--ipa-muted);
+    max-width: 560px;
+    margin: 0 auto;
+  }
+
+  /* Compare card headers */
+  .ipa-cmp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding-bottom: 0.6rem;
+    margin-bottom: 0.7rem;
+    border-bottom: 1px solid var(--ipa-border-hover);
+  }
+  .ipa-cmp-title {
+    font-size: 1.06rem;
+    font-weight: 700;
+    color: #FFFFFF;
+    word-break: break-word;
+  }
+
+  /* Citation quote card */
+  .ipa-source-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    align-items: center;
+    margin-bottom: 0.35rem;
+  }
+  .ipa-source-quote {
+    background: #080D18;
+    border-left: 3px solid var(--ipa-indigo);
+    border-radius: 0 9px 9px 0;
+    padding: 0.7rem 0.9rem;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 0.79rem;
+    line-height: 1.58;
+    color: #CBD5E1;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin-bottom: 0.78rem;
+  }
+
+  /* Responsive adjustments */
+  @media (max-width: 900px) {
+    .ipa-hero { padding: 1.1rem 1.2rem; }
+    .ipa-hero h1 { font-size: 1.45rem; }
+  }
+  @media (max-width: 640px) {
+    .ipa-hero h1 { font-size: 1.25rem; }
+    .ipa-table { font-size: 0.82rem; }
+    .ipa-table thead th, .ipa-table tbody td { padding: 0.58rem 0.65rem; }
+    [data-testid="stChatMessage"] { padding: 0.78rem 0.9rem; }
+  }
 </style>
 """
 
+# Sanitizer-proof brand mark (pure CSS checkmark inside gradient tile)
+BRAND_ICON_HTML = '<div class="ipa-brand-check"></div>'
 
 # ----------------------------------------------------------------------------
-# State
+# Session state initialization
 # ----------------------------------------------------------------------------
-if "chats" not in st.session_state:
-    st.session_state.chats = chats.load_all()
-if not st.session_state.chats:
-    st.session_state.active = chats.create(st.session_state.chats)
-if st.session_state.get("active") not in st.session_state.chats:
-    st.session_state.active = chats.recent_first(st.session_state.chats)[0]["id"]
+if "api_url" not in st.session_state:
+    st.session_state.api_url = api_client.DEFAULT_API_URL
+if "qa_history" not in st.session_state:
+    # Separate conversation history per policy_id so chats never mix
+    st.session_state.qa_history = {}
+if "last_comparison" not in st.session_state:
+    st.session_state.last_comparison = None
+if "retrieval_mode" not in st.session_state:
+    st.session_state.retrieval_mode = "hybrid"
 
-ALL = st.session_state.chats
-
-
-@st.cache_resource(show_spinner=False)
-def get_kb(chat_id):
-    return RAG.KnowledgeBase(chats.index_path(chat_id))
-
-
-def short(text, n=30):
-    text = " ".join(text.split())
-    return text if len(text) <= n else text[: n - 1] + "…"
-
-
-def is_empty(c):
-    """A chat with no messages and no indexed files."""
-    return not c["messages"] and not (chats.index_path(c["id"]) / "index.faiss").exists()
-
-
-for _c in list(ALL.values()):  # drop leftover empty chats so the list stays clean
-    if _c["id"] != st.session_state.active and is_empty(_c):
-        chats.delete(ALL, _c["id"])
-
-cid = st.session_state.active
-chat = ALL[cid]
-kb = get_kb(cid)
 
 # ----------------------------------------------------------------------------
-# Sidebar: brand, Dark/Light mode toggle, New chat, Recent chats, Documents, Settings
+# Safe Markdown / table formatting helpers (frontend only — zero prompt changes)
+# ----------------------------------------------------------------------------
+_BR_RE = re.compile(r"&lt;br\s*/?&gt;|<br\s*/?>", re.IGNORECASE)
+_MONEY_RE = re.compile(
+    r"(\b(?:USD|EUR|GBP|INR|\$)\s?[\d,]+(?:\.\d+)?\b|\b\d+(?:\.\d+)?\s?%|\b\d+\s+(?:months?|days?|hours?|business days?|years?)\b)",
+    re.IGNORECASE,
+)
+_FULLWIDTH_BRACKET_RE = re.compile(r"【([^】]+)】")
+_CITE_INLINE_RE = re.compile(r"(\[[^\]]*p\.\d+[^\]]*\])", re.IGNORECASE)
+
+
+def _norm_brackets(text: str) -> str:
+    return _FULLWIDTH_BRACKET_RE.sub(r"[\1]", text)
+
+
+def _format_cell_html(raw: str) -> str:
+    """Escape cell text for XSS safety, restore <br> line breaks, and highlight key values."""
+    text = _norm_brackets(raw.strip())
+    escaped = html.escape(text)
+    escaped = _BR_RE.sub("<br>", escaped)
+    escaped = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", escaped)
+    escaped = re.sub(r"`([^`]+)`", r"<code>\1</code>", escaped)
+    escaped = _MONEY_RE.sub(r'<span class="ipa-val-hl">\1</span>', escaped)
+    escaped = _CITE_INLINE_RE.sub(r'<span class="ipa-cite-tag">\1</span>', escaped)
+    return escaped
+
+
+def _is_table_sep(line: str) -> bool:
+    s = line.strip()
+    if "|" not in s:
+        return False
+    cells = [c.strip() for c in s.strip("|").split("|")]
+    return bool(cells) and all(re.match(r"^:?-{2,}:?$", c) for c in cells)
+
+
+def _split_table_row(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _render_table_html(header: list[str], rows: list[list[str]]) -> str:
+    ths = "".join(f"<th>{html.escape(_norm_brackets(h))}</th>" for h in header)
+    body_rows = []
+    for row in rows:
+        padded = row + [""] * max(0, len(header) - len(row))
+        tds = "".join(f"<td>{_format_cell_html(cell)}</td>" for cell in padded[:len(header)])
+        body_rows.append(f"<tr>{tds}</tr>")
+    return (
+        '<div class="ipa-table-wrap"><table class="ipa-table">'
+        f"<thead><tr>{ths}</tr></thead><tbody>{''.join(body_rows)}</tbody>"
+        "</table></div>"
+    )
+
+
+def render_formatted_answer(answer_text: str):
+    """Render AI markdown cleanly: real line breaks for <br>, polished fintech tables, safe HTML."""
+    normalized = _norm_brackets(answer_text or "")
+    lines = normalized.splitlines()
+    i = 0
+    prose_buf: list[str] = []
+
+    def flush_prose():
+        if not prose_buf:
+            return
+        chunk = "\n".join(prose_buf).strip()
+        prose_buf.clear()
+        if chunk:
+            chunk = re.sub(r"<br\s*/?>", "  \n", chunk, flags=re.IGNORECASE)
+            st.markdown(chunk)
+
+    while i < len(lines):
+        if "|" in lines[i] and i + 1 < len(lines) and _is_table_sep(lines[i + 1]):
+            flush_prose()
+            header = _split_table_row(lines[i])
+            i += 2
+            rows = []
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            st.html(_render_table_html(header, rows))
+        else:
+            prose_buf.append(lines[i])
+            i += 1
+    flush_prose()
+
+
+# ----------------------------------------------------------------------------
+# Backend data & rendering helpers
+# ----------------------------------------------------------------------------
+@st.cache_data(ttl=15, show_spinner=False)
+def _cached_health(api_url: str) -> dict:
+    """Cache /health briefly so typing/widget reruns stay snappy."""
+    return api_client.health(base_url=api_url)
+
+
+def fetch_backend_state():
+    """Fetch backend health and indexed policies list."""
+    api_url = st.session_state.api_url
+    try:
+        info = _cached_health(api_url)
+        items = api_client.list_policies(base_url=api_url)
+        return info, items, None
+    except api_client.BackendError as exc:
+        _cached_health.clear()
+        return None, [], str(exc)
+
+
+def queue_question(text: str):
+    """Callback for quick-question suggestion buttons."""
+    st.session_state["pending_question"] = text
+
+
+def render_citations(sources: list[dict], heading: str = "Source citations & exact clauses"):
+    """Display policy name, page number, optional clause number, and verbatim excerpt."""
+    if not sources:
+        return
+    with st.expander(f"{heading} ({len(sources)})", icon=":material/menu_book:", expanded=False):
+        for s in sources:
+            clause_chip = (
+                f'<span class="ipa-chip ipa-chip-accent">{html.escape(str(s["clause"]))}</span>'
+                if s.get("clause")
+                else ""
+            )
+            meta_html = (
+                '<div class="ipa-source-meta">'
+                f'<span class="ipa-chip ipa-chip-blue">{html.escape(str(s["policy_name"]))}</span>'
+                f'<span class="ipa-chip">Page {int(s["page"])} ({html.escape(str(s["loc"]))})</span>'
+                f"{clause_chip}"
+                "</div>"
+                f'<div class="ipa-source-quote">{html.escape(str(s["text"]))}</div>'
+            )
+            st.html(meta_html)
+
+
+def render_policy_answer(result: dict, card_badge: str | None = None):
+    """Render an answer returned by /ask or /compare with citations and status handling."""
+    if card_badge:
+        chip_cls = "ipa-chip-blue" if card_badge == "Policy A" else "ipa-chip-accent"
+        st.html(
+            '<div class="ipa-cmp-head">'
+            f'<div class="ipa-cmp-title">{html.escape(str(result["policy_name"]))}</div>'
+            f'<span class="ipa-chip {chip_cls}">{html.escape(card_badge)}</span>'
+            "</div>"
+        )
+    if result.get("failed"):
+        st.error(result["answer"], title="Request failed", icon=":material/error:")
+        return
+    if result.get("not_found"):
+        st.warning("Not found in this policy.", icon=":material/search_off:")
+        return
+    render_formatted_answer(result["answer"])
+    render_citations(result.get("sources") or [])
+
+
+def _comparison_overview_df(comp: dict) -> pd.DataFrame:
+    """Build a structured factual summary table strictly from returned API citations."""
+    records = []
+    for label, key in (("Policy A", "policy_a"), ("Policy B", "policy_b")):
+        res = comp[key]
+        sources = res.get("sources") or []
+        if res.get("failed"):
+            status = "Error"
+        elif res.get("not_found"):
+            status = "Not found in policy"
+        else:
+            status = "Found in policy"
+        pages = sorted({f"p.{s['page']}" for s in sources})
+        clauses = []
+        for s in sources:
+            if s.get("clause") and s["clause"] not in clauses:
+                clauses.append(s["clause"])
+        records.append({
+            "Slot": label,
+            "Policy Name": res["policy_name"],
+            "Topic Status": status,
+            "Pages Cited": ", ".join(pages) if pages else "—",
+            "Clauses Cited": ", ".join(clauses) if clauses else "No clause numbers in PDF",
+        })
+    return pd.DataFrame(records)
+
+
+# ----------------------------------------------------------------------------
+# Inject CSS & fetch live backend state
+# ----------------------------------------------------------------------------
+st.html(CUSTOM_CSS)
+health_info, policy_list, backend_error = fetch_backend_state()
+
+if health_info and st.session_state.retrieval_mode not in RETRIEVAL_MODES:
+    st.session_state.retrieval_mode = health_info.get("retrieval_mode", "hybrid")
+
+total_policies = len(policy_list)
+total_pages = sum(int(p.get("pages", 0)) for p in policy_list)
+host_label = re.sub(r"^https?://", "", st.session_state.api_url).rstrip("/")
+
+# ----------------------------------------------------------------------------
+# Sidebar: brand, backend status, PDF upload, indexed policy cards, settings
 # ----------------------------------------------------------------------------
 with st.sidebar:
-    st.markdown("### :material/menu_book: Notes Assistant")
-    theme_mode = st.segmented_control(
-        "Appearance",
-        options=["Dark", "Light"],
-        default="Dark",
-        key="theme_mode",
-        format_func=lambda opt: f":material/dark_mode: {opt}" if opt == "Dark" else f":material/light_mode: {opt}",
-        label_visibility="collapsed",
+    st.html(
+        f"""
+        <div class="ipa-brand">
+          <div class="ipa-brand-icon">{BRAND_ICON_HTML}</div>
+          <div>
+            <div class="ipa-brand-title">Insurance Policy Assistant</div>
+            <div class="ipa-brand-sub">AI Policy Reader &amp; Comparator</div>
+          </div>
+        </div>
+        """
+    )
+
+    if backend_error:
+        st.html(
+            '<div class="ipa-status ipa-status-err">'
+            '<span class="ipa-status-left"><span class="ipa-dot ipa-dot-err"></span><span>Backend offline</span></span>'
+            f'<span class="ipa-status-port">{html.escape(host_label)}</span></div>'
+        )
+        st.caption(backend_error)
+    else:
+        st.html(
+            '<div class="ipa-status ipa-status-ok">'
+            '<span class="ipa-status-left"><span class="ipa-dot ipa-dot-ok"></span><span>FastAPI connected</span></span>'
+            f'<span class="ipa-status-port">{html.escape(host_label)}</span></div>'
+        )
+
+    st.html('<div class="ipa-side-label">Upload policy PDF</div>')
+    uploaded_file = st.file_uploader(
+        "Drag & drop or browse PDF",
+        type=["pdf"],
+        accept_multiple_files=False,
+        key="policy_uploader",
+        help="Text-based PDFs only. Empty, non-PDF, or scanned image PDFs are rejected.",
+    )
+    custom_name = st.text_input(
+        "Policy display name (optional)",
+        placeholder="e.g. Aurora Shield Basic",
+        key="policy_display_name",
+    )
+    if st.button(
+        "Upload and index",
+        icon=":material/upload_file:",
+        type="primary",
         width="stretch",
-    ) or "Dark"
-
-    if st.button("New chat", icon=":material/add:", type="primary", width="stretch", key="new_chat"):
-        if not is_empty(chat):  # reuse if already on an empty chat
-            st.session_state.active = chats.create(ALL)
-            st.rerun()
-
-    st.caption("Recent chats")
-    with st.container(key="chatlist", height=240, border=False):
-        listed = [c for c in chats.recent_first(ALL) if not is_empty(c)]
-        if not listed:
-            st.caption("Your chats will appear here.")
-        for c in listed:
-            is_cur = c["id"] == cid
-            col_a, col_b = st.columns([6, 1], vertical_alignment="center")
-            btn_key = f"{'active' if is_cur else 'chatbtn'}_{c['id']}"
-            icon = ":material/chat:" if is_cur else ":material/chat_bubble_outline:"
-            if col_a.button(
-                short(c["title"], 24),
-                key=btn_key,
-                icon=icon,
-                type="secondary" if is_cur else "tertiary",
-                width="stretch",
-            ):
-                st.session_state.active = c["id"]
-                st.rerun()
-            if col_b.button("×", key=f"del_{c['id']}", type="tertiary", help="Delete this conversation"):
-                chats.delete(ALL, c["id"])
-                get_kb.clear()
-                st.rerun()
-
-    files = kb.files()
-    with st.expander(f"Documents ({len(files)})", icon=":material/folder:", expanded=False):
-        if not files:
-            st.caption("No files attached yet. Use + in the message box.")
-        for f in files:
-            col_a, col_b = st.columns([5, 1], vertical_alignment="center")
-            col_a.markdown(f":material/description: {short(f, 22)}")
-            col_a.caption(f"{kb.chunk_count(f)} chunks")
-            if col_b.button("×", key=f"rm_{cid}_{f}", type="tertiary", help=f"Remove {f}"):
-                kb.remove_file(f)
-                (chats.files_dir(cid) / f).unlink(missing_ok=True)
-                chat["messages"].append(
-                    {"role": "assistant", "kind": "note", "content": f"Removed **{f}** from this chat."}
-                )
-                chats.touch(chat)
-                chats.save_all(ALL)
-                st.rerun()
-
-    with st.container(key="side_bottom"):
-        with st.popover("Settings", icon=":material/settings:", width="stretch"):
-            mode = st.selectbox(
-                "Retrieval mode",
-                RAG.MODES,
-                index=RAG.MODES.index(RAG.DEFAULT_MODE) if RAG.DEFAULT_MODE in RAG.MODES else 3,
-                help="rerank = best quality (needs sentence-transformers). hybrid = vector + keyword.",
-            )
-            if mode == "rerank" and not RAG.rerank_available():
-                st.caption("sentence-transformers not installed: using hybrid instead.")
-            SHOW_ALL = st.toggle(
-                "Show passages for Not found",
-                value=False,
-                help="Turn on to see what the search returned when an answer says Not found.",
-            )
-            st.caption(f"LLM ({RAG.LLM_PROVIDER}): " + ", ".join(RAG.LLM_MODELS))
-            st.caption(f"Embeddings: {RAG.EMBED_ID}")
-
-        with st.popover("About", icon=":material/info:", width="stretch"):
-            st.markdown(
-                "**Notes Assistant**  \nAsk questions about your own documents. Hybrid search and a "
-                "reranker find the right passages, and every answer cites the page it came from."
-            )
-
-st.html(theme_css(theme_mode))
-
-if kb.stale:  # index was built with a different embedding model (e.g. after Gemini -> Groq)
-    with st.status("Re-indexing this chat's files for the new embedding model…", expanded=True) as s:
-        bar = st.progress(0)
-        results = kb.rebuild(
-            chats.files_dir(cid),
-            progress=lambda a, b: bar.progress(a / b),
-            on_wait=lambda sec: s.update(label=f"Re-indexing… pausing {sec}s for the rate limit"),
-        )
-        bad = [f"{n}: {r}" for n, r in results if isinstance(r, str)]
-        s.update(label="Re-indexed" + (f" (problems: {'; '.join(bad)})" if bad else ""), state="complete")
-
-
-# ----------------------------------------------------------------------------
-# Rendering
-# ----------------------------------------------------------------------------
-ACTIONS = [
-    ("Ask", ":material/chat_bubble_outline:"),
-    ("Summarize", ":material/article:"),
-    ("Quiz", ":material/help_outline:"),
-]
-
-
-def request_action(kind, idx):
-    """Click handler for the buttons under an answer (idx = that answer, None = whole document)."""
-    if kind == "Ask":
-        st.session_state.followup = idx
-    else:
-        st.session_state.pending = {"kind": kind, "idx": idx}
-
-
-def topic_of(messages, idx):
-    """The subject an answer was about: its saved topic, else the question that preceded it."""
-    if idx is None:
-        return ""
-    if messages[idx].get("topic"):
-        return messages[idx]["topic"]
-    for j in range(idx - 1, -1, -1):
-        if messages[j]["role"] == "user":
-            return messages[j]["content"]
-    return ""
-
-
-def render_sources(m):
-    not_found = "not found in your documents" in m["content"].lower()
-    if not m.get("sources") or (not_found and not SHOW_ALL):
-        return
-    with st.expander(f"Sources ({len(m['sources'])})", icon=":material/menu_book:"):
-        for s in m["sources"]:
-            st.markdown(f"**{s['file']} · {s['loc']}**")
-            st.text(s["text"])
-
-
-def render_actions(m, idx):
-    """Ask / Summarize / Quiz directly below the Sources of every AI answer."""
-    if m["role"] != "assistant" or m.get("kind") not in ("text", "quiz"):
-        return
-    if m["content"].startswith("All models failed"):
-        return
-    with st.container(horizontal=True):
-        for label, icon in ACTIONS:
-            st.button(
-                label,
-                icon=icon,
-                key=f"act_{label.lower()}_{cid}_{idx}",
-                on_click=request_action,
-                args=(label, idx),
-                width="content",
-            )
-    if st.session_state.get("followup") == idx and not globals().get("value"):
-        st.caption("↳ Follow-up on this answer: type your question in the message box below.")
-
-
-def render_quiz(m, idx):
-    st.markdown(m["content"])
-    done = 0
-    for i, q in enumerate(m["quiz"]):
-        st.markdown(f"**{i + 1}. {q['question']}**")
-        pick = st.radio(
-            "answer",
-            q["options"],
-            index=None,
-            key=f"quiz_{cid}_{idx}_{i}",
-            label_visibility="collapsed",
-        )
-        if pick is not None:
-            done += 1
-            if q["options"].index(pick) == q["answer_index"]:
-                st.success(f"Correct. {q['explanation']}")
-            else:
-                st.error(f"Not quite. Answer: {q['options'][q['answer_index']]}. {q['explanation']}")
-    if done == len(m["quiz"]):
-        right = sum(
-            1 for i, q in enumerate(m["quiz"])
-            if st.session_state.get(f"quiz_{cid}_{idx}_{i}") == q["options"][q["answer_index"]]
-        )
-        st.markdown(f"### Score: {right} / {len(m['quiz'])}")
-
-
-def render_answer_text(m, idx):
-    if m.get("kind") == "quiz":
-        render_quiz(m, idx)
-    else:
-        st.markdown(m["content"])
-
-
-def render_body(m, idx):
-    render_answer_text(m, idx)
-    render_sources(m)
-    render_actions(m, idx)
-
-
-def render_message(m, idx):
-    if m["role"] == "user":
-        with st.chat_message("user"):
-            st.markdown(html.escape(m["content"]).replace("\n", "  \n"))
-        return
-    with st.chat_message("assistant"):
-        render_body(m, idx)
-
-
-def unpack(value):
-    """chat_input returns text and attached files; handle both shapes."""
-    if isinstance(value, str):
-        return value.strip(), []
-    get = value.get if hasattr(value, "get") else (lambda k, d=None: getattr(value, k, d))
-    return (get("text") or "").strip(), list(get("files") or [])
-
-
-def _make_reply(content, docs, topic, quiz=None):
-    if quiz:
-        reply = {
-            "role": "assistant",
-            "kind": "quiz",
-            "quiz": quiz,
-            "content": f"**Quiz: {topic or 'your documents'}**",
-        }
-    else:
-        reply = {"role": "assistant", "kind": "text", "content": content}
-    failed = reply["content"].startswith("All models failed")
-    reply["sources"] = [] if failed else RAG.to_sources(RAG.cited_sources(reply["content"], docs))
-    reply["topic"] = topic
-    return reply
-
-
-def generate(kind, topic, history=None, stream=False):
-    """The one place that calls the backend for Ask, Summarize and Quiz."""
-    if kind == "Quiz":
-        quiz, raw, docs = RAG.make_quiz(kb, topic, mode)
-        out = raw if raw.startswith("All models failed") else "Not found in your documents."
-        return _make_reply(out, docs, topic, quiz=quiz)
-    if not stream:
-        if kind == "Summarize":
-            out, docs = RAG.summarize(kb, topic, mode)
-        else:
-            out, docs = RAG.answer(kb, topic, mode, history)
-        return _make_reply(out, docs, topic)
-
-    with st.status("Searching your documents…", expanded=False) as status:
-        try:
-            if kind == "Summarize":
-                gen, docs = RAG.summarize_stream(kb, topic, mode)
-            else:
-                gen, docs = RAG.answer_stream(kb, topic, mode, history)
-            status.update(label="Generating answer…", state="complete")
-        except RuntimeError as e:
-            msg = str(e)
-            status.update(label="Could not answer", state="error")
-            safe = msg if msg.startswith("All models failed") else "Could not generate an answer."
-            reply = _make_reply(safe, [], topic)
-            st.markdown(reply["content"])
-            return reply
-        except Exception:  # noqa: BLE001
-            status.update(label="Could not answer", state="error")
-            reply = _make_reply("Could not generate an answer.", [], topic)
-            st.markdown(reply["content"])
-            return reply
-
-    slot = st.empty()
-    with slot:
-        out = st.write_stream(gen)
-    if not isinstance(out, str):
-        out = "".join(map(str, out))
-
-    if kind != "Summarize" and RAG.is_not_found(out):
-        gen2, docs2 = RAG.answer_retry_stream(kb, topic, docs, mode, history)
-        if gen2 is not None:
-            slot.empty()
-            with slot:
-                out = st.write_stream(gen2)
-            if not isinstance(out, str):
-                out = "".join(map(str, out))
-            docs = docs2
-
-    return _make_reply(out, docs, topic)
-
-
-# ----------------------------------------------------------------------------
-# Main area
-# ----------------------------------------------------------------------------
-value = st.chat_input(
-    "Ask a question or attach files (+)",
-    accept_file="multiple",
-    file_type=RAG.SUPPORTED_TYPES,
-    key="chat_box",
-)
-messages = chat["messages"]
-
-if not messages and not value:
-    has_files = bool(kb.files())
-    with st.container(border=True):
-        st.title("Ask your documents", anchor=False)
-        st.write(
-            "Attach PDF, Word, PowerPoint, or text files using **+** in the message box below. "
-            "Every answer includes page-level citations."
-        )
-        if has_files:
-            st.caption("Your documents are indexed and ready.")
-            with st.container(horizontal=True):
-                st.button(
-                    "Summarize document",
-                    icon=":material/article:",
-                    key="act_summarize_hero",
-                    on_click=request_action,
-                    args=("Summarize", None),
-                    width="content",
-                )
-                st.button(
-                    "Quiz me",
-                    icon=":material/help_outline:",
-                    key="act_quiz_hero",
-                    on_click=request_action,
-                    args=("Quiz", None),
-                    width="content",
-                )
-        else:
-            st.caption("Start by attaching a document below.")
-
-for i, m in enumerate(messages):
-    render_message(m, i)
-
-pending = st.session_state.pop("pending", None)
-if pending:  # Summarize or Quiz clicked under an answer (or on the empty chat)
-    kind = pending["kind"]
-    topic = topic_of(messages, pending["idx"])
-    user_msg = {
-        "role": "user",
-        "kind": "text",
-        "content": f"{kind}: {topic}" if topic else f"{kind} the documents",
-    }
-    render_message(user_msg, len(messages))
-    messages.append(user_msg)
-    if not kb.files():
-        reply = {
-            "role": "assistant",
-            "kind": "note",
-            "content": "Attach a document first using **+** in the message box.",
-        }
-        render_message(reply, len(messages))
-    else:
-        with st.chat_message("assistant"):
-            if kind == "Quiz":
-                with st.spinner("Thinking…"):
-                    reply = generate(kind, topic)
-                render_body(reply, len(messages))
-            else:
-                reply = generate(kind, topic, stream=True)
-                render_sources(reply)
-                render_actions(reply, len(messages))
-    messages.append(reply)
-    chats.touch(chat)
-    chats.save_all(ALL)
-
-if value:
-    text, uploads = unpack(value)
-
-    for up in uploads:  # 1. index attached files
-        dest = chats.files_dir(cid) / Path(up.name).name
-        dest.write_bytes(up.getvalue())
-        with st.status(f"Indexing {up.name}…", expanded=True) as status:
-            bar = st.progress(0.0)
-            note_slot = st.empty()
-            note_slot.caption("Reading and splitting the file…")
-
-            def on_progress(done, total, bar=bar, note_slot=note_slot):
-                bar.progress(done / total)
-                note_slot.caption(f"Embedding {done} of {total} chunks…")
-
-            def on_wait(sec, status=status, note_slot=note_slot, name=up.name):
-                status.update(label=f"Indexing {name}… pausing {sec}s for rate limit")
-                note_slot.caption(f"Pausing {sec}s for free-tier rate limit…")
-
+        key="upload_policy_btn",
+        disabled=uploaded_file is None or bool(backend_error),
+    ):
+        with st.spinner(f"Validating & indexing {uploaded_file.name}…"):
             try:
-                n = kb.add_file(dest, progress=on_progress, on_wait=on_wait)
-                bar.progress(1.0)
-                note_slot.caption(f"Done: {n} chunks indexed.")
-                status.update(label=f"Added {up.name} ({n} chunks)", state="complete")
-                note = f"Added **{up.name}** ({n} chunks). You can ask about it now."
-            except ValueError as e:
-                dest.unlink(missing_ok=True)
-                status.update(label=f"Could not add {up.name}", state="error")
-                note = f"Could not add **{up.name}**: {e}"
-            except Exception as e:  # noqa: BLE001
-                dest.unlink(missing_ok=True)
-                logger.warning("Failed to index %s (%s)", up.name, type(e).__name__)
-                status.update(label=f"Could not add {up.name}", state="error")
-                note = f"Could not add **{up.name}**. Check the file format and provider settings."
-        messages.append({"role": "assistant", "kind": "note", "content": note})
-        render_message(messages[-1], len(messages) - 1)
-        if chat["title"] == "New chat":
-            chat["title"], chat["auto_title"] = short(up.name, 40), True
+                created = api_client.upload_policy(
+                    filename=uploaded_file.name,
+                    data=uploaded_file.getvalue(),
+                    policy_name=custom_name,
+                    base_url=st.session_state.api_url,
+                )
+                st.toast(f"Indexed {created['name']}", icon=":material/task_alt:")
+                st.rerun()
+            except api_client.BackendError as exc:
+                st.error(str(exc), title="Upload rejected", icon=":material/error:")
 
-    if text:  # 2. a question typed in the message box (a follow-up if Ask was pressed)
-        follow = st.session_state.pop("followup", None)
-        history = list(messages[: follow + 1]) if follow is not None else list(messages)
-        user_msg = {"role": "user", "kind": "text", "content": text}
-        render_message(user_msg, len(messages))
-        messages.append(user_msg)
-        if chat["title"] == "New chat" or chat.get("auto_title"):
-            chat["title"], chat["auto_title"] = short(text, 40), False
+    st.html(f'<div class="ipa-side-label">Indexed policies ({total_policies})</div>')
+    if not policy_list:
+        st.caption("No policies uploaded yet. Add a PDF above to get started.")
+    for pol in policy_list:
+        col_card, col_del = st.columns([5.2, 0.9], vertical_alignment="center", gap="small")
+        col_card.html(
+            '<div class="ipa-policy-card">'
+            f'<div class="ipa-policy-name">{html.escape(str(pol["name"]))}</div>'
+            f'<div class="ipa-policy-file">{html.escape(str(pol["filename"]))}</div>'
+            '<div class="ipa-policy-meta">'
+            f'<span class="ipa-chip ipa-chip-blue">{int(pol["pages"])} pages</span>'
+            f'<span class="ipa-chip">{int(pol["chunks"])} chunks</span>'
+            "</div></div>"
+        )
+        if col_del.button(
+            "×",
+            key=f"del_pol_{pol['id']}",
+            help=f"Remove {pol['name']}",
+            type="tertiary",
+        ):
+            try:
+                api_client.delete_policy(pol["id"], base_url=st.session_state.api_url)
+                st.session_state.qa_history.pop(pol["id"], None)
+                st.toast(f"Removed {pol['name']}", icon=":material/delete:")
+                st.rerun()
+            except api_client.BackendError as exc:
+                st.error(str(exc), icon=":material/error:")
 
-        if not kb.files():
-            reply = {
-                "role": "assistant",
-                "kind": "note",
-                "content": "Attach a document first using **+** in the message box.",
-            }
-            render_message(reply, len(messages))
-        else:
-            with st.chat_message("assistant"):
-                reply = generate("Ask", text, history, stream=True)
-                render_sources(reply)
-                render_actions(reply, len(messages))
-        messages.append(reply)
+    st.space("small")
+    with st.expander("Settings", icon=":material/settings:", expanded=False):
+        default_mode = health_info.get("retrieval_mode", "hybrid") if health_info else "hybrid"
+        mode_index = RETRIEVAL_MODES.index(default_mode) if default_mode in RETRIEVAL_MODES else 1
+        st.selectbox(
+            "Retrieval mode",
+            options=RETRIEVAL_MODES,
+            index=mode_index,
+            key="retrieval_mode",
+            help="rerank = hybrid + cross-encoder; hybrid = vector + BM25; mmr = diverse; sim = vector only.",
+        )
+        if health_info:
+            st.caption(f"LLM ({health_info['llm_provider']}): {', '.join(health_info['llm_models'])}")
+            st.caption(f"Embeddings: {health_info['embed_id']}")
+            if not health_info.get("rerank_available"):
+                st.caption("sentence-transformers not installed; rerank falls back to hybrid.")
+        st.text_input("Backend API URL", key="api_url")
 
-    chats.touch(chat)
-    chats.save_all(ALL)
-    if uploads:
-        st.rerun()  # refresh the sidebar document list
+    with st.expander("About", icon=":material/info:", expanded=False):
+        st.markdown(
+            "**Insurance Policy Assistant - RAG**  \n"
+            "Adapted from an earlier PDF question-answering app (Notes Assistant). "
+            "Each uploaded policy has its own isolated FAISS index so answers never mix."
+        )
+
+# ----------------------------------------------------------------------------
+# Main Dashboard: hero header, KPI metric cards, disclaimer
+# ----------------------------------------------------------------------------
+st.html(
+    """
+    <div class="ipa-hero">
+      <div class="ipa-hero-kicker">AI-Powered RAG Dashboard</div>
+      <h1>Your Insurance, Simplified.</h1>
+      <p>Understand, analyze and compare your insurance policies with AI.</p>
+    </div>
+    """
+)
+
+k1, k2, k3 = st.columns(3)
+k1.metric("Total indexed policies", str(total_policies), border=True, height="stretch")
+k2.metric("Total PDF pages", str(total_pages), border=True, height="stretch")
+k3.metric(
+    "Backend status",
+    "Offline" if backend_error else "Online",
+    border=True,
+    height="stretch",
+)
+
+st.info(
+    "Answers are for informational purposes only and are not legal or insurance advice. "
+    "The insurer's official policy document is always final.",
+    title="Informational only",
+    icon=":material/gavel:",
+)
+
+tab_ask, tab_compare = st.tabs(
+    [":material/chat: Ask a policy", ":material/compare_arrows: Compare two policies"]
+)
+
+policy_by_id = {p["id"]: p for p in policy_list}
+policy_ids = [p["id"] for p in policy_list]
+
+# ----------------------------------------------------------------------------
+# Tab 1: Ask a Policy (ChatGPT-style conversation interface)
+# ----------------------------------------------------------------------------
+with tab_ask:
+    if not policy_list:
+        st.html(
+            """
+            <div class="ipa-empty">
+              <div class="ipa-empty-title">No policies indexed yet</div>
+              <div class="ipa-empty-sub">Upload an insurance policy PDF in the sidebar to ask about coverage, exclusions, waiting periods, or claim conditions.</div>
+            </div>
+            """
+        )
+    else:
+        with st.container(border=False):
+            col_sel, col_clear = st.columns([5, 1.25], vertical_alignment="bottom")
+            selected_id = col_sel.selectbox(
+                "Active policy",
+                options=policy_ids,
+                format_func=lambda pid: f"{policy_by_id[pid]['name']}  ·  {policy_by_id[pid]['filename']}",
+                key="ask_policy_id",
+            )
+            history = st.session_state.qa_history.setdefault(selected_id, [])
+            if col_clear.button(
+                "Clear chat",
+                icon=":material/delete_sweep:",
+                key="clear_chat_btn",
+                width="stretch",
+                disabled=not history,
+            ):
+                st.session_state.qa_history[selected_id] = []
+                st.rerun()
+
+            with st.container(horizontal=True):
+                for label, icon, prompt_text in ASK_QUICK_TOPICS:
+                    st.button(
+                        label,
+                        icon=icon,
+                        key=f"quick_{label.lower().replace(' ', '_')}",
+                        on_click=queue_question,
+                        args=(prompt_text,),
+                        disabled=bool(backend_error),
+                        width="content",
+                    )
+
+        if not history:
+            sel_meta = policy_by_id[selected_id]
+            st.html(
+                '<div class="ipa-empty">'
+                f'<div class="ipa-empty-title">Ready to answer questions about {html.escape(sel_meta["name"])}</div>'
+                f'<div class="ipa-empty-sub">{int(sel_meta["pages"])} pages indexed in an isolated vector store. '
+                'Select a quick question above or type your own below.</div></div>'
+            )
+
+        for msg in history:
+            if msg["role"] == "user":
+                with st.chat_message("user", avatar=":material/person:"):
+                    st.markdown(html.escape(msg["content"]).replace("\n", "  \n"))
+            else:
+                with st.chat_message("assistant", avatar=":material/shield:"):
+                    render_policy_answer(msg["result"])
+
+        typed_q = st.chat_input(
+            "Ask about coverage, exclusions, waiting periods, or claim conditions…",
+            key="policy_question_input",
+            disabled=bool(backend_error),
+        )
+        question = (typed_q or "").strip() or st.session_state.pop("pending_question", "").strip()
+
+        if question and selected_id:
+            with st.chat_message("user", avatar=":material/person:"):
+                st.markdown(html.escape(question).replace("\n", "  \n"))
+            history_payload = [
+                {
+                    "role": m["role"],
+                    "content": m["content"] if m["role"] == "user" else m["result"]["answer"],
+                }
+                for m in history
+            ]
+            history.append({"role": "user", "content": question})
+
+            with st.chat_message("assistant", avatar=":material/shield:"):
+                with st.spinner(f"Analyzing {policy_by_id[selected_id]['name']}…"):
+                    try:
+                        res = api_client.ask_policy(
+                            policy_id=selected_id,
+                            question=question,
+                            mode=st.session_state.retrieval_mode,
+                            history=history_payload,
+                            base_url=st.session_state.api_url,
+                        )
+                    except api_client.BackendError as exc:
+                        res = {
+                            "policy_id": selected_id,
+                            "policy_name": policy_by_id[selected_id]["name"],
+                            "answer": str(exc),
+                            "not_found": False,
+                            "failed": True,
+                            "sources": [],
+                        }
+                render_policy_answer(res)
+            history.append({"role": "assistant", "result": res})
+
+# ----------------------------------------------------------------------------
+# Tab 2: Compare Two Policies
+# ----------------------------------------------------------------------------
+with tab_compare:
+    if len(policy_list) < 2:
+        st.html(
+            """
+            <div class="ipa-empty">
+              <div class="ipa-empty-title">Upload at least two policies to compare</div>
+              <div class="ipa-empty-sub">Each policy is queried independently so findings and citations never mix.</div>
+            </div>
+            """
+        )
+    else:
+        with st.container(border=True):
+            c1, c2 = st.columns(2)
+            pol_a_id = c1.selectbox(
+                "Policy A",
+                options=policy_ids,
+                index=0,
+                format_func=lambda pid: f"{policy_by_id[pid]['name']} ({policy_by_id[pid]['filename']})",
+                key="compare_policy_a",
+            )
+            pol_b_id = c2.selectbox(
+                "Policy B",
+                options=policy_ids,
+                index=1,
+                format_func=lambda pid: f"{policy_by_id[pid]['name']} ({policy_by_id[pid]['filename']})",
+                key="compare_policy_b",
+            )
+
+            topic_choice = st.segmented_control(
+                "Comparison topic",
+                options=COMPARE_TOPICS,
+                default="Waiting periods",
+                key="compare_topic_choice",
+            )
+            if topic_choice == "Custom":
+                topic = st.text_input(
+                    "Custom comparison topic",
+                    placeholder="e.g. ambulance coverage, room rent limit, maternity benefit",
+                    key="compare_custom_topic",
+                )
+            else:
+                topic = topic_choice or "Waiting periods"
+
+            if st.button(
+                "Compare policies",
+                icon=":material/compare_arrows:",
+                type="primary",
+                key="compare_btn",
+                disabled=bool(backend_error),
+            ):
+                if pol_a_id == pol_b_id:
+                    st.error("Please choose two different policies to compare.", icon=":material/error:")
+                elif not topic.strip():
+                    st.error("Please enter a comparison topic.", icon=":material/error:")
+                else:
+                    with st.spinner(f"Comparing both policies on '{topic}'…"):
+                        try:
+                            st.session_state.last_comparison = api_client.compare_policies(
+                                policy_a_id=pol_a_id,
+                                policy_b_id=pol_b_id,
+                                topic=topic.strip(),
+                                mode=st.session_state.retrieval_mode,
+                                base_url=st.session_state.api_url,
+                            )
+                        except api_client.BackendError as exc:
+                            st.error(str(exc), title="Comparison failed", icon=":material/error:")
+
+        comp = st.session_state.last_comparison
+        if comp:
+            st.markdown(f"#### Comparison results: **{comp['topic']}**")
+            st.dataframe(
+                _comparison_overview_df(comp),
+                hide_index=True,
+                width="stretch",
+                alt="Comparison citation overview table",
+            )
+
+            col_a, col_b = st.columns(2, border=True)
+            with col_a:
+                render_policy_answer(comp["policy_a"], card_badge="Policy A")
+            with col_b:
+                render_policy_answer(comp["policy_b"], card_badge="Policy B")
